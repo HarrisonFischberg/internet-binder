@@ -22,8 +22,11 @@ struct RootView: View {
     @State private var tab = "home"
     private func learnedMessage(_ offer: LearnedOffer) -> String {
         let one = offer.ids.count == 1
-        let who = offer.creator.isEmpty ? "the same account" : "@" + offer.creator
-        let what = one ? "One other save from \(who) isn't" : "\(offer.ids.count) other saves from \(who) aren't"
+        let who = offer.creator.isEmpty ? (offer.brand.isEmpty ? "the same account" : "") : "@" + offer.creator
+        let from = who.isEmpty ? offer.brand : who
+        let what = who.isEmpty
+            ? (one ? "One other \(from) save isn't" : "\(offer.ids.count) other \(from) saves aren't")
+            : (one ? "One other save from \(from) isn't" : "\(offer.ids.count) other saves from \(from) aren't")
         return "\(what) matched to a store page yet. Your AI can read \(one ? "it" : "them") again and look on \(offer.shop) first. Every change can be undone."
     }
     private var learnedTitle: String {

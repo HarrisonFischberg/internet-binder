@@ -115,6 +115,33 @@ export function collectionExamples(collections, items) {
   return collections.map((c) => ({ ...c, examples: by.get(c.id) || [] }));
 }
 
+// Where saves like this one sit (pure): the collections you put other saves from the same account, of the
+// same brand or of the same kind of product in (saves you filed or confirmed yourself, never the AI's own
+// filing). { collection, count, because }, most first, at most three: what a link taught about the product
+// (its brand, its kind) is a reason to file this one beside them.
+export function likeCollections(item, items, collections, max = 3) {
+  const lower = (v) => String(v || '').trim().toLowerCase();
+  const creator = lower(item.instagram?.creator).replace(/^@/, '');
+  const brand = lower(item.details?.brand);
+  const kind = lower(item.details?.category);
+  const byId = new Map((collections || []).map((c) => [c.id, c]));
+  const tally = new Map();
+  for (const o of items || []) {
+    const col = byId.get(o.collectionId);
+    if (o.id === item.id || o.deletedAt || !col) continue;
+    if (!(filedByYou(o) || o.filingConfirmed || sameCollection(o, col))) continue;
+    const why = creator && lower(o.instagram?.creator).replace(/^@/, '') === creator ? 'same account'
+      : brand.length >= 3 && lower(o.details?.brand) === brand ? `same brand, ${item.details.brand}`
+        : kind.length >= 3 && lower(o.details?.category) === kind ? `same kind, ${item.details.category}` : '';
+    if (!why) continue;
+    const t = tally.get(col.id) || { collection: col.name, count: 0, because: new Set() };
+    t.count++;
+    t.because.add(why);
+    tally.set(col.id, t);
+  }
+  return [...tally.values()].sort((a, b) => b.count - a.count).slice(0, max).map((t) => ({ collection: t.collection, count: t.count, because: [...t.because].join('; ') }));
+}
+
 // Files one save with AI and applies the checked answer. deviceOnly: work that runs by itself stays on the
 // device's model while it's there. items(): the library's saves for examples (iOS passes its picture-free
 // list). Throws when the model fails, so a run can stop on a bad key; the save stays as it was.
@@ -128,9 +155,11 @@ export async function fileSave(store, id, { runId = '', deviceOnly = false, item
   if (!collections.length) return null;
   const withExamples = collectionExamples(collections, items ? await items() : await store.getItems());
   const ig = item.instagram || {};
+  const like = likeCollections(item, items ? await items() : await store.getItems(), collections);
   const answer = await fileWithAI({
     title: item.title, kind: kindOf(item), caption: ig.caption || '', creator: ig.creator || '', hashtags: ig.hashtags || [],
     description: item.description && item.description !== ig.caption ? item.description : '', note: item.note || '', site: item.retailer || item.host || '',
+    brand: item.details?.brand || '', like,
   }, withExamples, settings, key);
   // Anything you did in the meantime wins: read it again, and the collections as they are now.
   const current = await store.getItem(id);

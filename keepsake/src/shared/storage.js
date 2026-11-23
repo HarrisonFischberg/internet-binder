@@ -1328,7 +1328,7 @@ function mergePrefs(base, incoming, idMap) {
   const lessons = (list) => (Array.isArray(list) ? list : []).filter((l) => l && typeof l.creator === 'string' && typeof l.site === 'string')
     .map((l) => ({ creator: sanitizeText(l.creator, 80).toLowerCase(), site: sanitizeText(l.site, 120).toLowerCase(), shop: sanitizeText(l.shop, 80), brand: sanitizeText(l.brand, 60), at: sanitizeText(l.at, 40) }));
   const seen = new Map();
-  for (const l of [...lessons(out.productShops), ...lessons(incoming.productShops)]) seen.set(`${l.creator} ${l.site}`, l);
+  for (const l of [...lessons(out.productShops), ...lessons(incoming.productShops)]) seen.set(`${l.creator}|${l.creator ? '' : l.brand.toLowerCase()}|${l.site}`, l);
   out.productShops = [...seen.values()].slice(-200);
   if (Number.isFinite(Number(incoming.confidenceThreshold))) out.confidenceThreshold = Number(incoming.confidenceThreshold);
   if (typeof incoming.autoCreateCollections === 'boolean') out.autoCreateCollections = incoming.autoCreateCollections;

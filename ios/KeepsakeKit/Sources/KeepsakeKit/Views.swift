@@ -132,7 +132,13 @@ public struct ProductLink: Decodable, Sendable {
     public let creator: String?
     /// The shop's site the link taught for that account (empty when it taught nothing).
     public let lessonSite: String?
+    /// The brand the link taught the shop for, when there was no account to learn it by.
+    public let lessonBrand: String?
     public let related: [String]?
+    /// The collection the product on the page was filed into afterwards (empty when it stayed), and the log
+    /// entry that Undo takes back with the rest.
+    public let movedTo: String?
+    public let moveLogId: String?
 }
 
 /// The Wish List (shared/wishlist.js): everything still to buy, from every collection and Review, with the
@@ -215,9 +221,9 @@ extension Library {
     /// Add product link: the store page you paste becomes this save's shop page. Read once, without
     /// cookies.
     /// Undo of a product link: the shop it taught for that account is forgotten too.
-    public func forgetProductLesson(creator: String, site: String) async throws {
+    public func forgetProductLesson(creator: String, site: String, brand: String = "") async throws {
         try await prepare()
-        _ = try await core.call("views.forgetProductLesson", [creator, site])
+        _ = try await core.call("views.forgetProductLesson", [creator, site, brand])
     }
 
     /// `rewrite`: the page is the product, so the card is rebuilt from it (name, price, picture) and your AI

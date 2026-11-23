@@ -142,6 +142,27 @@
     if (revision < 0 || revision !== listed.revision) listed = { revision, items: JSON.parse(__native.db.listItems()) };
     return listed.items.slice();
   };
+  // After a product link: which of your collections the product on the page belongs in (provider.cleanupWithAI,
+  // with where saves like it already sit), applied through the same rules as Fix with AI: a save you filed
+  // yourself never moves, an AI-filed one moves only when the answer is sure. { movedTo, moveLogId } or {}.
+  const refileLinked = async (id) => {
+    const settings = await store.getSettings();
+    const key = K.provider.keyFor(settings, await store.getSecret('aiApiKey'));
+    if (!K.provider.aiAvailable(settings, key)) return {};
+    const [item, collections, prefs] = await Promise.all([store.getItem(id), store.getCollections(), store.getPrefs()]);
+    if (!item || item.deletedAt || !collections.length) return {};
+    const col = item.collectionId ? collections.find((c) => c.id === item.collectionId) : null;
+    const entry = { ref: 'i0', item: item.instagram?.caption ? { ...item, description: item.instagram.caption } : item, live: null, currentCollection: col ? col.name : '', like: K.filing.likeCollections(item, listItems(), collections) };
+    const ai = (await K.provider.cleanupWithAI([entry], collections, settings, key)).get('i0');
+    if (!ai) return {};
+    const plan = K.aiFix.planFixes(item, ai, { scope: 'all', threshold: prefs.confidenceThreshold || 0.6, keepTitle: true });
+    const move = plan.changes.find((c) => c.field === 'collection');
+    if (!move) return {};
+    const only = { patch: Object.fromEntries(Object.entries(plan.patch).filter(([k]) => ['collectionId', 'needsReview', 'categorizationSource', 'confidence', 'categorizationReason', 'previousCollections'].includes(k))), changes: [move] };
+    const entryLog = await K.aiFix.applyFix(store, item, only, { runId: `link-file-${id}`, reason: ai.reason || '' });
+    await store.appendAiLog([entryLog]);
+    return { movedTo: move.to || '', moveLogId: entryLog.id };
+  };
 
   // The same answers as storage.js, asked of SQLite's columns instead of parsing every save: these run
   // each time the app opens or comes back.
@@ -476,16 +497,22 @@
     // Add product link: the store page you pasted becomes this save's shop page (understand.js
     // linkProductPage). Read once, without cookies. { ok, error, site, read, ai, aiError, title, price, logId } for Undo.
     // Undo of a product link: the shop it taught for that account is forgotten too.
-    async forgetProductLesson(creator, site) {
+    async forgetProductLesson(creator, site, brand) {
       const prefs = await store.getPrefs();
-      await store.updatePrefs({ productShops: K.understand.dropProductLesson(prefs.productShops, String(creator || ''), String(site || '')) });
+      await store.updatePrefs({ productShops: K.understand.dropProductLesson(prefs.productShops, String(creator || ''), String(site || ''), String(brand || '')) });
       return true;
     },
     // rewrite: the page is the product, so the card is rebuilt from it and your AI reads the page for the
     // summary, features and specs (the page's text goes to your provider, or stays on device with Apple Intelligence).
     async linkProduct(id, link, rewrite) {
       try {
-        return await K.understand.linkProductPage(store, id, link, { fetchPage: viaNative('fetchAskedPage'), loadImage: viaNative('loadAskedImage'), rewrite: !!rewrite });
+        const r = await K.understand.linkProductPage(store, id, link, { fetchPage: viaNative('fetchAskedPage'), loadImage: viaNative('loadAskedImage'), rewrite: !!rewrite });
+        // What the page showed the save to be (its brand, its kind) says where it belongs: the collection is
+        // checked again, and an AI move you haven't made yourself can be corrected (never one you filed).
+        if (r.ok && rewrite && r.logId) {
+          try { Object.assign(r, await refileLinked(id)); } catch (e) { /* the card is already updated */ }
+        }
+        return r;
       } catch (e) {
         return { ok: false, error: String((e && e.message) || e) || 'Something went wrong.' };
       }
@@ -558,7 +585,7 @@
         const collections = await store.getCollections();
         const entries = batch.map((item, n) => {
           const col = item.collectionId ? collections.find((c) => c.id === item.collectionId) : null;
-          return { ref: `i${n}`, item: item.instagram?.caption ? { ...item, description: item.instagram.caption } : item, live: null, currentCollection: col ? col.name : '' };
+          return { ref: `i${n}`, item: item.instagram?.caption ? { ...item, description: item.instagram.caption } : item, live: null, currentCollection: col ? col.name : '', like: K.filing.likeCollections(item, listItems(), collections) };
         });
         let results;
         try {

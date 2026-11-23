@@ -123,6 +123,19 @@ test('AI cleanup: only prices present in the input survive, only existing collec
   assert.ok(sent.includes('Kitchen') && sent.includes('Dutch'));
 });
 
+test('AI cleanup: the product\'s brand and kind and where saves like it were filed go along, and the rules say to judge by the product', async () => {
+  const text = JSON.stringify({ items: [{ ref: 'a', title: 'HOKA Bondi 8', collection: 'Kitchen', confidence: 0.9 }] });
+  const { fn, calls } = fakeFetch({ content: [{ type: 'text', text }] });
+  globalThis.fetch = fn;
+  await cleanupWithAI([{ ref: 'a', item: { title: 'HOKA Bondi 8', details: { brand: 'HOKA', category: 'running shoes' } }, like: [{ collection: 'Home Decor', count: 2, because: 'same brand, HOKA' }] }], cols, anthropic, 'sk-test');
+  const body = calls[0].body;
+  const user = body.messages[0].content[0].text;
+  assert.match(user, /"brand":"HOKA"/);
+  assert.match(user, /"kindOfProduct":"running shoes"/);
+  assert.match(user, /similarSavesAreIn.*Home Decor \(2, same brand, HOKA\)/);
+  assert.match(JSON.stringify(body.system), /Judge by what the product is/);
+});
+
 test('AI find online: links not in the search results are dropped', async () => {
   const text = JSON.stringify({ candidates: [
     { name: 'Real lamp', url: 'https://fenwick.example/shade/', price: 64, confidence: 0.8 },

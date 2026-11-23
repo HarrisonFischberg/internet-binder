@@ -810,12 +810,13 @@ extension LibraryModel {
             } else if !(r.aiError ?? "").isEmpty {
                 said += ". Your AI didn't answer, so only the page's own details were used."
             }
+            if let to = r.movedTo, !to.isEmpty { said += ". Filed in \(to)" }
             if let id = r.logId {
                 show(said) { @MainActor in
-                    try? await lib.undoAI([id])
+                    try? await lib.undoAI([id] + (r.moveLogId.map { [$0] } ?? []))
                     // What the link taught goes with it, and so does the offer made on its strength.
-                    if let creator = r.creator, let taught = r.lessonSite, !creator.isEmpty, !taught.isEmpty {
-                        try? await lib.forgetProductLesson(creator: creator, site: taught)
+                    if let taught = r.lessonSite, !taught.isEmpty {
+                        try? await lib.forgetProductLesson(creator: r.creator ?? "", site: taught, brand: r.lessonBrand ?? "")
                     }
                     if self.offerSerial == serial { self.offerSerial += 1 }
                     self.learnedOffer = nil
@@ -827,7 +828,7 @@ extension LibraryModel {
             }
             // Other saves from the same account: offered once the sheet has gone.
             if aiReady, r.logId != nil, let related = r.related, !related.isEmpty {
-                let offer = LearnedOffer(ids: related, creator: r.creator ?? "", shop: site)
+                let offer = LearnedOffer(ids: related, creator: r.creator ?? "", brand: r.lessonBrand ?? "", shop: site)
                 Task { @MainActor in
                     try? await Task.sleep(for: .seconds(0.9))
                     guard self.offerSerial == serial else { return }

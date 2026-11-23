@@ -648,3 +648,22 @@ test("linkProductPage: the page's picture is fetched and kept on the device, not
   assert.deepEqual(asked, ['https://cdn.brewhaus.example.com/mug.jpg']);
   assert.equal((await store.getItem(it.id)).image, 'data:image/jpeg;base64,AAAA');
 });
+
+test('a link also teaches by brand: another account\'s save naming the brand is offered and hinted, a save with no account still teaches, Undo forgets by brand', async () => {
+  const store = await linkStore();
+  const mine = await store.addItem(post('daily trainer', { id: 'a1', kind: 'link', collectionId: null }));
+  const other = await store.addItem({ ...post('HOKA Bondi 8, max cushion for long runs', { id: 'a2', kind: 'product', collectionId: null, url: 'https://www.instagram.com/p/B8/' }), instagram: { caption: 'HOKA Bondi 8, max cushion', creator: 'someoneelse', hashtags: [] } });
+  await store.addItem({ ...post('a mug', { id: 'a3', kind: 'product', collectionId: null, url: 'https://www.instagram.com/p/MUG/' }), instagram: { caption: 'chokaa mug', creator: 'someoneelse', hashtags: [] } });
+  const page = `<html><head><meta property="og:site_name" content="Fleet Feet"><script type="application/ld+json">${JSON.stringify({ '@type': 'Product', name: 'Men\'s HOKA Clifton 9', brand: { name: 'HOKA' }, offers: { price: '145.00', priceCurrency: 'USD' } })}</script></head></html>`;
+  const r = await linkProductPage(store, mine.id, 'https://www.fleetfeet.com/products/clifton-9', { fetchPage: async () => page, rewrite: true });
+  assert.deepEqual([r.ok, r.creator, r.related], [true, 'cook', [other.id]]); // by brand, not the account; "chokaa" is not HOKA
+  const prefs = await store.getPrefs();
+  assert.deepEqual(shopHintsFor(other, prefs).map((h) => h.site), ['fleetfeet.com']);
+  assert.deepEqual(shopHintsFor({ title: 'a mug', instagram: { creator: 'someoneelse' } }, prefs), []);
+  // No account: the brand alone is the lesson, one per brand and site, and Undo drops it by brand.
+  const lone = productLesson({ title: 'x' }, 'https://www.fleetfeet.com/p/1', 'Fleet Feet', 'HOKA');
+  assert.deepEqual([lone.creator, lone.brand], ['', 'HOKA']);
+  const both = addProductLesson(addProductLesson([], lone), productLesson({ title: 'x' }, 'https://www.fleetfeet.com/p/2', 'Fleet Feet', 'Brooks'));
+  assert.equal(both.length, 2);
+  assert.deepEqual(dropProductLesson(both, '', 'fleetfeet.com', 'hoka').map((l) => l.brand), ['Brooks']);
+});

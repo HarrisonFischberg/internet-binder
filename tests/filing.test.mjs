@@ -2,7 +2,7 @@
 // isn't yours, reasons that aren't in the save, or "not sure" never file anything; what you filed stays.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { verifiedEvidence, planFiling, fileSave } from '../keepsake/src/shared/filing.js';
+import { verifiedEvidence, planFiling, fileSave, likeCollections } from '../keepsake/src/shared/filing.js';
 import { createStore, memoryBackend, memoryRecordBackend } from '../keepsake/src/shared/storage.js';
 import { setLocalModel } from '../keepsake/src/ai/provider.js';
 
@@ -114,4 +114,21 @@ test('Apple Intelligence on its own files only where the sorter agrees', async (
   assert.match(disagree.saved.categorizationReason, /Apple Intelligence suggests Funny/);
   const asked = await run('Funny', { deviceOnly: false });
   assert.equal(asked.saved.collectionId, asked.fun.id, 'Fix with AI you ask for is not held back');
+});
+
+test('likeCollections: where you filed saves of the same account, brand or kind, never the AI\'s own filing', () => {
+  const cols = [{ id: 'c1', name: 'Clothing' }, { id: 'c2', name: 'Technology' }];
+  const item = { id: 'x', instagram: { creator: 'trailrunnerco' }, details: { brand: 'HOKA', category: 'running shoes' } };
+  const mk = (id, collectionId, extra = {}) => ({ id, collectionId, categorizationSource: 'manual', details: {}, instagram: {}, ...extra });
+  const items = [
+    mk('a', 'c1', { details: { brand: 'hoka' } }), mk('b', 'c1', { details: { category: 'Running Shoes' } }),
+    mk('c', 'c2', { instagram: { creator: 'trailrunnerco' } }),
+    mk('d', 'c2', { categorizationSource: 'ai', details: { brand: 'HOKA' } }), // the AI's own filing teaches nothing
+    mk('e', 'c2', { details: { brand: 'Dell' } }), item,
+  ];
+  assert.deepEqual(likeCollections(item, items, cols), [
+    { collection: 'Clothing', count: 2, because: 'same brand, HOKA; same kind, running shoes' },
+    { collection: 'Technology', count: 1, because: 'same account' },
+  ]);
+  assert.deepEqual(likeCollections({ id: 'y', details: {} }, items, cols), []);
 });

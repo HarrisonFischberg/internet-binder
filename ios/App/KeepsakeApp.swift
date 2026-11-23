@@ -32,6 +32,8 @@ struct LearnedOffer: Identifiable, Equatable {
     let id = UUID()
     let ids: [String]
     let creator: String
+    /// The brand it was learned by when there is no account.
+    var brand = ""
     let shop: String
 }
 

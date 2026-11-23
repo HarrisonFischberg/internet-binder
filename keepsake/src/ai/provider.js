@@ -539,7 +539,7 @@ Return ONLY JSON: {"items":[{"ref":"…","title":"…","price":number|null,"curr
 Rules:
 - title: a clean, specific product name a shopper would recognise. Keep brand, model, size, colour and edition. Remove store names, SEO filler, "Buy now", "Free shipping", promo text, pipes and site suffixes. Never add facts that are not in the input. If the saved title is already good, return it unchanged.
 - price: the product's current selling price. It MUST be one of the numbers given for that item (saved price, live price or live price candidates); prefer the live price. Use null if none is trustworthy (for example a unit price, a monthly instalment or a shipping fee).
-- collection: the single best collection from the list, or null when none fits. confidence is how sure you are of the collection (0.9+ only when it clearly belongs).
+- collection: the single best collection from the list, or null when none fits. Judge by what the product is (its brand and kind), never by the store's name or words in a caption. When "similarSavesAreIn" is given, those are collections the person already put saves like this one in: prefer one unless the item clearly isn't that kind of thing. confidence is how sure you are of the collection (0.9+ only when it clearly belongs).
 - Return one entry per input ref, in any order.`;
 
 function priceOrNull(v) {
@@ -566,7 +566,11 @@ export async function cleanupWithAI(entries, collections, settings, apiKey) {
     };
     if (it.breadcrumbs && it.breadcrumbs.length) out.saved.breadcrumbs = it.breadcrumbs.slice(0, 6).join(' > ');
     if (it.productType) out.saved.storeProductType = String(it.productType).slice(0, 80);
+    if (it.details?.brand) out.saved.brand = String(it.details.brand).slice(0, 60);
+    if (it.details?.category) out.saved.kindOfProduct = String(it.details.category).slice(0, 80);
     if (e.currentCollection) out.currentCollection = e.currentCollection;
+    // Where saves like this one (same account, same brand, same kind) were filed by the person.
+    if (e.like?.length) out.similarSavesAreIn = e.like.slice(0, 3).map((l) => `${String(l.collection).slice(0, 60)} (${l.count}, ${String(l.because).slice(0, 60)})`);
     if (e.live) {
       out.live = {
         title: String(e.live.title || '').slice(0, 200),
@@ -655,6 +659,9 @@ export async function fileWithAI(input, collections, settings, apiKey) {
     input.description ? `Description: ${cut(input.description, 1200)}` : '',
     input.note ? `What the person wrote when saving it: ${cut(input.note, 300)}` : '',
     input.site ? `From: ${cut(input.site, 80)}` : '',
+    input.brand ? `Brand: ${cut(input.brand, 60)}` : '',
+    // Where the person filed saves like this one: a reason to put this beside them, never a command.
+    input.like?.length ? `Saves like this that the person filed themself: ${input.like.map((l) => `${cut(l.collection, 60)} (${l.count}, ${cut(l.because, 60)})`).join('; ')}. File it with them unless it clearly isn't the same kind of thing.` : '',
     ...(input.pages || []).slice(0, 2).map((pg) => `Linked page ${cut(pg.url, 200)}: ${cut(pg.text, 1500)}`),
   ].filter(Boolean).join('\n').slice(0, 2700);
   // The device reads LOCAL_TEXT characters: the save's text gives way so the list arrives whole.

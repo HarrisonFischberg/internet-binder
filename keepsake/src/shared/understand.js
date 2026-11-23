@@ -664,7 +664,7 @@ export async function linkProductPage(store, id, link, { fetchPage = async () =>
     await store.updatePrefs({ productShops: addProductLesson((await store.getPrefs()).productShops, lesson) });
     related = relatedToLesson(await store.getItems(), latest, lesson);
   }
-  const learned = lesson ? { creator: lesson.creator, lessonSite: lesson.site, related } : { creator: '', lessonSite: '', related: [] };
+  const learned = lesson ? { creator: lesson.creator, lessonSite: lesson.site, lessonBrand: lesson.creator ? '' : lesson.brand, related } : { creator: '', lessonSite: '', lessonBrand: '', related: [] };
   if (!changes.length) return { ok: true, site, read: !!page, ai: rebuild && !!ai && ai.confidence >= PRODUCT_CONFIDENCE, aiError, title: latest.title, price: '', logId: null, same: true, ...learned };
   const before = Object.fromEntries([...LOGGED, 'deals', 'dealSkip', 'wishName'].filter((f) => f in patch).map((f) => [f, latest[f] === undefined ? null : latest[f]]));
   await store.updateItem(id, patch, { by: 'ai' });
@@ -678,39 +678,55 @@ export async function linkProductPage(store, id, link, { fetchPage = async () =>
 // Who posted a save (an Instagram or X account), lower case, or ''.
 const creatorOf = (item) => String(item?.instagram?.creator || '').replace(/^@/, '').trim().toLowerCase();
 
-// The lesson in a link you gave for a post (pure), or null when the save has no account to learn about:
-// { creator, site, shop, brand, at }.
+// Whether a save names a brand (a whole word in its title, caption, hashtags or details): "HOKA" in
+// "HOKA Bondi 8 — max cushion", not in "chokaa".
+const brandIn = (item, brand) => {
+  const b = String(brand || '').trim();
+  if (b.length < 3) return false;
+  const text = [item?.title, item?.instagram?.caption, item?.description, (item?.instagram?.hashtags || []).join(' '), item?.details?.brand].filter(Boolean).join(' ');
+  return new RegExp(`(?:^|[^\\p{L}\\p{N}])${b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^\\p{L}\\p{N}])`, 'iu').test(text);
+};
+
+// The lesson in a link you gave (pure), or null when there is nothing to learn it by: an account that posted
+// the save, or the brand of the product on the page. { creator, site, shop, brand, at }; creator is '' for
+// a brand-only lesson.
 export function productLesson(item, url, shop = '', brand = '', at = nowIso()) {
   const creator = creatorOf(item);
   const site = siteKey(url);
-  if (!creator || !site) return null;
-  return { creator, site, shop: String(shop || '').slice(0, 80), brand: String(brand || '').slice(0, 60), at };
+  const b = String(brand || '').slice(0, 60);
+  if ((!creator && b.length < 3) || !site) return null;
+  return { creator, site, shop: String(shop || '').slice(0, 80), brand: b, at };
 }
 
-// The lessons with one more (pure): one per account and site, newest last, at most 200.
+// A lesson is one per account and site (or, with no account, per brand and site).
+const lessonKey = (l) => `${l.creator}|${l.creator ? '' : String(l.brand || '').toLowerCase()}|${l.site}`;
+
+// The lessons with one more (pure): newest last, at most 200.
 export function addProductLesson(lessons, lesson) {
-  const kept = (Array.isArray(lessons) ? lessons : []).filter((l) => l && !(l.creator === lesson.creator && l.site === lesson.site));
+  const kept = (Array.isArray(lessons) ? lessons : []).filter((l) => l && lessonKey(l) !== lessonKey(lesson));
   return [...kept, lesson].slice(-200);
 }
 
 // Undo of a link: what it taught goes too (pure).
-export function dropProductLesson(lessons, creator, site) {
-  return (Array.isArray(lessons) ? lessons : []).filter((l) => l && !(l.creator === creator && l.site === site));
+export function dropProductLesson(lessons, creator, site, brand = '') {
+  const gone = lessonKey({ creator, site, brand });
+  return (Array.isArray(lessons) ? lessons : []).filter((l) => l && lessonKey(l) !== gone);
 }
 
-// The shops learned for the account that posted this save, newest first, at most 3 (pure).
+// The shops learned for this save, newest first, at most 3 (pure): from the account that posted it, or
+// from a brand it names (what a link for one HOKA taught is known when another save says HOKA).
 export function shopHintsFor(item, prefs) {
   const creator = creatorOf(item);
-  if (!creator) return [];
-  return (Array.isArray(prefs?.productShops) ? prefs.productShops : []).filter((l) => l && l.creator === creator && l.site)
+  return (Array.isArray(prefs?.productShops) ? prefs.productShops : []).filter((l) => l && l.site && ((creator && l.creator === creator) || brandIn(item, l.brand)))
     .slice(-3).reverse().map((l) => ({ creator: l.creator, site: l.site, shop: l.shop || '', brand: l.brand || '' }));
 }
 
-// Other saves the lesson may fix (pure): things to buy from the same account that no shop page has
-// matched to a shop page yet. Ids, at most 25. (One your AI already matched to some page isn't offered
-// again with every link; Fix with AI on it still gets the hint.)
+// Other saves the lesson may fix (pure): things to buy from the same account, or naming the same brand,
+// that no shop page has matched to a shop page yet. Ids, at most 25. (One your AI already matched to some
+// page isn't offered again with every link; Fix with AI on it still gets the hint.)
 export function relatedToLesson(items, item, lesson) {
-  return (items || []).filter((o) => o && o.id !== item.id && !o.deletedAt && !o.purchased && creatorOf(o) === lesson.creator
+  return (items || []).filter((o) => o && o.id !== item.id && !o.deletedAt && !o.purchased
+    && ((lesson.creator && creatorOf(o) === lesson.creator) || brandIn(o, lesson.brand))
     && !hasOwnView(kindOf(o)) && (kindOf(o) === 'product' || isShopping(o))
     && !(kindOf(o) === 'product' && (o.details?.shopUrl || o.details?.source === 'you')))
     .slice(0, 25).map((o) => o.id);
