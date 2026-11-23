@@ -94,7 +94,7 @@ struct WishListScreen: View {
             Text(checkAllCost + "Your AI provider searches the web for each one, using your key. Keep the app open while it runs. You can stop any time.")
         }
         .sheet(item: $naming) { row in
-            WishNameSheet(row: row, canFind: canFind && model.dealRun == nil)
+            ProductDetailsSheet(save: row.item, row: row, canFind: canFind && model.dealRun == nil)
         }
         .sheet(isPresented: $settings, onDismiss: { Task { await model.refreshAIReady(); await load() } }) { SettingsScreen() }
         // model.saves changes when any save does (a price, Purchased, a sync from another device).
@@ -352,7 +352,7 @@ private struct WishRow: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Couldn't tell exactly which product this is.").font(.subheadline).foregroundStyle(t.ink)
             Button { name() } label: {
-                Label("Say which product", systemImage: "pencil").font(.subheadline.weight(.semibold)).frame(minHeight: 32)
+                Label("Provide product details", systemImage: "link").font(.subheadline.weight(.semibold)).frame(minHeight: 32)
             }
             .buttonStyle(.bordered).buttonBorderShape(.capsule).tint(t.ink)
             .accessibilityIdentifier("wishList.sayWhich")
@@ -507,7 +507,7 @@ struct DealPanel: View {
             }
         }
         .sheet(item: $naming) { row in
-            WishNameSheet(row: row, canFind: canFind && model.dealRun == nil)
+            ProductDetailsSheet(save: row.item, row: row, canFind: canFind && model.dealRun == nil)
         }
         .task(id: "\(save.id)|\(model.savesChanged)|\(model.dealsChanged)") { await load() }
     }
@@ -519,14 +519,13 @@ struct DealPanel: View {
 }
 
 /// The button at the top right of something to buy: the ways to give it more to go on. Fix with AI reads
-/// the save again, Find Deals looks for prices, Add Product Link takes the store page you paste, and Name
-/// the Exact Product says which one it is in your words.
+/// the save again, Find Deals looks for prices, and Provide Product Details takes the store page you paste
+/// (or the exact product in your words).
 struct ProductHelpMenu: View {
     let save: Save
     @Environment(LibraryModel.self) private var model
     @State private var one: WishList.One?
-    @State private var naming: WishList.Row?
-    @State private var linking = false
+    @State private var providing = false
 
     private var canFind: Bool { one?.keyReady == true && one?.searchReady == true }
 
@@ -542,219 +541,207 @@ struct ProductHelpMenu: View {
             }
             // Not for a recipe, a place or the like that happens to sit in a collection: those aren't one thing to buy.
             if save.kind == "product" || one?.row != nil {
-                Button("Add Product Link…", systemImage: "link") { linking = true }
-            }
-            if let row = one?.row {
-                Button("Name the Exact Product…", systemImage: "pencil") { naming = row }
-                    .disabled(model.dealRun != nil)
+                Button("Provide Product Details…", systemImage: "link") { providing = true }
             }
         } label: {
             Label("Improve", systemImage: "sparkles")
         }
-        .accessibilityHint("Ways to add what's missing: a store link, the exact product, prices, or another read by AI.")
+        .accessibilityHint("Ways to add what's missing: the product's page, prices, or another read by AI.")
         .accessibilityIdentifier("save.improve")
         .task(id: "\(save.id)|\(model.savesChanged)|\(model.dealsChanged)") {
             guard let lib = model.library, let next = try? await lib.wishRow(save.id) else { return }
             if next != one { one = next }
         }
-        .sheet(item: $naming) { row in
-            WishNameSheet(row: row, canFind: canFind && model.dealRun == nil)
+        .sheet(isPresented: $providing) {
+            ProductDetailsSheet(save: save, row: one?.row, canFind: canFind && model.dealRun == nil)
         }
-        .sheet(isPresented: $linking) { ProductLinkSheet(save: save) }
     }
 }
 
-/// Add Product Link: paste the product's page in a store. The page is read once and becomes the save's shop
-/// page, and the card is rewritten from it (LibraryModel.rewriteProduct). Undo on the toast.
-private struct ProductLinkSheet: View {
+/// Provide product details: the product's page on a store's site. It is read and compared with what was
+/// saved (the post, its caption and picture), and the card is rebuilt from both: the page's name, price and
+/// pictures, the post's own picture kept behind them. Other saves from the same shop that look thin are then
+/// offered the same read. A name instead of a link still says which product Find deals should search for.
+/// Undo is on the toast.
+struct ProductDetailsSheet: View {
     let save: Save
+    var row: WishList.Row? = nil
+    var canFind = false
     @Environment(LibraryModel.self) private var model
     @Environment(\.ks) private var t
     @Environment(\.dismiss) private var dismiss
-    @State private var link = ""
+    @State private var url = ""
+    @State private var name = ""
     @State private var working = false
     @State private var problem = ""
-    @FocusState private var focused: Bool
+    @State private var done: ProductRewrite?
+    @FocusState private var focus: Field?
+    private enum Field { case url, name }
 
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Paste the product's page from a store. This save is rewritten from it: the page's name, price and picture\(model.aiReady ? ", with a summary and details written by your AI" : ""). Find deals then knows exactly which product you mean. You can undo it.")
-                    .font(.subheadline).foregroundStyle(t.inkMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 10) {
-                    TextField("https://", text: $link)
-                        .keyboardType(.URL).textContentType(.URL)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .submitLabel(.go)
-                        .focused($focused)
-                        .onSubmit { start() }
-                        .disabled(working)
-                        .foregroundStyle(t.ink)
-                        .padding(.horizontal, 16).frame(minHeight: 52)
-                        .background(t.well, in: Capsule())
-                        .overlay(Capsule().strokeBorder(focused ? t.accent : t.rule, lineWidth: focused ? 1.5 : 1))
-                        .accessibilityLabel("Product link")
-                        .accessibilityIdentifier("productLink.field")
-                    // The system Paste button reads the clipboard only when tapped, so iOS never asks to allow it.
-                    PasteButton(payloadType: URL.self) { urls in
-                        if let url = urls.first { link = url.absoluteString; start() }
-                    }
-                    .labelStyle(.iconOnly)
-                    .buttonBorderShape(.circle)
-                    .controlSize(.large)
-                    .tint(t.accentForWhiteGlyph)
-                    .disabled(working)
-                    .accessibilityLabel("Paste the link you copied")
-                }
-                if !problem.isEmpty {
-                    Label(problem, systemImage: "exclamationmark.circle")
-                        .font(.subheadline).foregroundStyle(t.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("productLink.problem")
-                }
-                Spacer(minLength: 0)
-                PrimarySlab(working ? "Reading the page…" : "Add Link", symbol: "link", kind: "product") { start() }
-                    .overlay(alignment: .leading) {
-                        if working { ProgressView().tint(t.onPrimary).padding(.leading, 24).accessibilityHidden(true) }
-                    }
-                    .disabled(!working && link.trimmingCharacters(in: .whitespaces).isEmpty)
-                    .accessibilityIdentifier("productLink.add")
-            }
-            .padding(20)
-            .background(TableBackground())
-            .navigationTitle("Add Product Link")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(working) } }
-        }
-        .presentationDetents([.medium, .large])
-        .interactiveDismissDisabled(working)
-        .onAppear { focused = true }
-    }
-
-    private func start() {
-        guard !working else { return }
-        let text = link.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        working = true
-        problem = ""
-        Task {
-            defer { working = false }
-            if let failed = await model.rewriteProduct(save, from: text) {
-                problem = failed
-                Haptic.warning()
-                UIAccessibility.post(notification: .announcement, argument: failed)
-            } else {
-                dismiss()
-            }
-        }
-    }
-}
-
-/// Where you say exactly which product a save is: brand, model, size, colour. Find deals searches for
-/// these words instead of the save's title, which doesn't change.
-private struct WishNameSheet: View {
-    let row: WishList.Row
-    let canFind: Bool
-    @Environment(LibraryModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
-    @State private var text = ""
-    @State private var working = false
-    @State private var problem = ""
-    @FocusState private var focused: Bool
-
-    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var current: String { row.wishName.isEmpty ? row.item.title : row.wishName }
-    /// A link instead of a name: the product's own page, which the save is then rewritten from.
-    private var isLink: Bool { ProductLinkText.isLink(trimmed) }
+    private var address: String { url.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var hasURL: Bool { !address.isEmpty }
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var current: String { row.map { $0.wishName.isEmpty ? $0.item.title : $0.wishName } ?? save.title }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    TextField("Brand, model, size, colour, or a link", text: $text, axis: .vertical)
-                        .lineLimit(2...5).focused($focused)
-                        .textInputAutocapitalization(isLink ? .never : .sentences)
-                        .disabled(working)
-                        .accessibilityIdentifier("wishList.nameField")
-                    if working {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("Reading the page…").foregroundStyle(.secondary)
-                        }
-                        .accessibilityElement(children: .combine)
-                    }
-                    if !problem.isEmpty {
-                        Label(problem, systemImage: "exclamationmark.circle")
-                            .font(.subheadline)
-                            .accessibilityIdentifier("wishList.nameProblem")
-                    }
-                } header: {
-                    Text("Exactly which product?")
-                } footer: {
-                    Text(isLink
-                         ? "That's a link. The page is read and this save is rewritten from it: its name, price and picture\(model.aiReady ? ", with a summary and details written by your AI" : ""). Prices found before are cleared. You can undo it."
-                         : "Type the model and the size or colour you want, and Find deals searches for those words. Or paste a link to the product's page, and the save is rewritten from that page.")
-                        .accessibilityIdentifier("wishList.nameFooter")
-                }
-                if !row.product.isEmpty && row.product != text && !working {
-                    Section("The last search priced it as") {
-                        Button(row.product) { text = row.product }.foregroundStyle(.primary)
-                    }
-                }
-                if !row.wishName.isEmpty && !working {
-                    Section {
-                        Button("Go back to the save's title") { save(row.item.title, find: false) }
-                    }
-                }
+                if let done { result(done) } else { input }
             }
-            .navigationTitle("Product name").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("Provide product details").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                // Cancel stays live while a page is read: the read carries on and its result shows as a toast.
-                ToolbarItem(placement: .cancellationAction) { Button(working ? "Close" : "Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    if isLink {
-                        Button("Read this page") { readLink() }
-                            .disabled(working)
-                            .accessibilityIdentifier("wishList.nameSave")
-                    } else {
-                        Button(canFind ? "Save and find deals" : "Save") { save(trimmed, find: canFind) }
-                            .disabled(trimmed.isEmpty || (trimmed == current && row.state != "unsure" && row.state != "unchecked" && row.state != "none"))
-                            .accessibilityIdentifier("wishList.nameSave")
+                if done == nil {
+                    // Cancel stays live while a page is read: the read carries on and its result shows as a toast.
+                    ToolbarItem(placement: .cancellationAction) { Button(working ? "Close" : "Cancel") { dismiss() } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        if hasURL {
+                            Button("Read this page") { read() }
+                                .disabled(working)
+                                .accessibilityIdentifier("productDetails.read")
+                        } else {
+                            Button(canFind ? "Save and find deals" : "Save") { saveName() }
+                                .disabled(trimmedName.isEmpty || trimmedName == current)
+                                .accessibilityIdentifier("wishList.nameSave")
+                        }
                     }
+                } else {
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.accessibilityIdentifier("productDetails.done") }
                 }
             }
         }
         .presentationDetents([.medium, .large])
-        .onAppear { text = current; focused = true }
+        .interactiveDismissDisabled(false)
+        .onAppear { name = row == nil ? "" : current; focus = .url }
     }
 
-    /// A link was typed: the save is rewritten from that page. The sheet stays up while it reads, and
-    /// says why if it can't.
-    private func readLink() {
-        guard !working else { return }
-        working = true
-        problem = ""
-        Task {
-            defer { working = false }
-            if let failed = await model.rewriteProduct(row.item, from: trimmed) {
-                problem = failed
-                Haptic.warning()
-                UIAccessibility.post(notification: .announcement, argument: failed)
-            } else {
-                dismiss()
+    @ViewBuilder private var input: some View {
+        Section {
+            HStack(spacing: 10) {
+                TextField("Enter URL", text: $url)
+                    .keyboardType(.URL).textContentType(.URL)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .submitLabel(.go)
+                    .focused($focus, equals: .url)
+                    .onSubmit { if hasURL { read() } }
+                    .disabled(working)
+                    .accessibilityLabel("Product page URL")
+                    .accessibilityIdentifier("productDetails.url")
+                // The system Paste button reads the clipboard only when tapped, so iOS never asks to allow it.
+                PasteButton(payloadType: URL.self) { urls in
+                    if let u = urls.first { url = u.absoluteString; read() }
+                }
+                .labelStyle(.iconOnly).buttonBorderShape(.circle)
+                .tint(t.accentForWhiteGlyph)
+                .disabled(working)
+                .accessibilityLabel("Paste the link you copied")
+            }
+            if working {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Reading the page…").foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            if !problem.isEmpty {
+                Label(problem, systemImage: "exclamationmark.circle")
+                    .font(.subheadline)
+                    .accessibilityIdentifier("productDetails.problem")
+            }
+        } header: {
+            Text("The product's page")
+        } footer: {
+            Text("The link to this product on a store's or the brand's own site. Binder reads the page and compares it with what you saved, then rebuilds the card from both: name, price, pictures and details\(model.aiReady ? ", with a summary written by your AI" : ""). You can undo it.")
+        }
+        if row != nil, !working {
+            Section {
+                TextField("Brand, model, size, colour", text: $name, axis: .vertical)
+                    .lineLimit(1...4)
+                    .focused($focus, equals: .name)
+                    .accessibilityIdentifier("wishList.nameField")
+                if let r = row, !r.product.isEmpty, r.product != name {
+                    Button("The last search priced it as \(r.product)") { name = r.product }.foregroundStyle(.primary)
+                }
+                if let r = row, !r.wishName.isEmpty {
+                    Button("Go back to the save's title") { name = r.item.title; saveName() }
+                }
+            } header: {
+                Text("No link? Say which product")
+            } footer: {
+                Text("Find deals searches for these words instead of the save's title, which doesn't change.")
             }
         }
     }
 
-    private func save(_ name: String, find: Bool) {
+    @ViewBuilder private func result(_ r: ProductRewrite) -> some View {
+        Section {
+            Label("Updated from \(r.site)", systemImage: "checkmark.circle.fill")
+                .accessibilityIdentifier("productDetails.done.title")
+            if r.unlike {
+                Label("This page doesn't look like what the post was about. Check the name and picture, or tap Undo on the message below.", systemImage: "exclamationmark.triangle")
+                    .font(.subheadline)
+            }
+        }
+        if !r.related.isEmpty {
+            Section {
+                ForEach(r.related.prefix(5)) { Text($0.title).lineLimit(1) }
+                if r.related.count > 5 { Text("and \(r.related.count - 5) more").foregroundStyle(.secondary) }
+                Button(working ? "Updating…" : "Update \(r.related.count == 1 ? "it" : "them")") { updateOthers(r) }
+                    .disabled(working)
+                    .accessibilityIdentifier("productDetails.updateOthers")
+            } header: {
+                Text("More from \(r.site)")
+            } footer: {
+                Text("\(r.related.count == 1 ? "This save is" : "These saves are") from the same shop and still missing a price, a picture or details. Each is read again from its own link. Nothing you wrote is replaced, and you can undo it.")
+            }
+        }
+    }
+
+    private func read() {
+        guard !working, hasURL else { return }
+        working = true
+        problem = ""
+        focus = nil
+        Task {
+            defer { working = false }
+            let r = await model.rewriteProduct(save, from: address)
+            if let failed = r.problem {
+                problem = failed
+                Haptic.warning()
+                UIAccessibility.post(notification: .announcement, argument: failed)
+            } else if r.related.isEmpty && !r.unlike {
+                dismiss()
+            } else {
+                done = r
+            }
+        }
+    }
+
+    private func updateOthers(_ r: ProductRewrite) {
+        guard !working else { return }
+        working = true
+        Task {
+            await model.refreshProducts(r.related.map(\.id), site: r.site)
+            working = false
+            dismiss()
+        }
+    }
+
+    private func saveName() {
+        guard let row, !trimmedName.isEmpty else { return }
+        let find = canFind
+        let value = trimmedName
         dismiss()
-        Task { await model.setWishName(row.item, name, find: find) }
+        Task { await model.setWishName(row.item, value, find: find) }
     }
 }
 
-private extension String {
-    var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
+/// What providing a product page did: words to show when it couldn't be read, or the shop and the thin saves
+/// from it that could be filled in the same way.
+struct ProductRewrite {
+    var problem: String?
+    var site = ""
+    var related: [ProductLink.Related] = []
+    var unlike = false
 }
 
 /// Tells a link from a product's name in the "which product" field: one run of text with no spaces that
@@ -843,14 +830,15 @@ extension LibraryModel {
         })
     }
 
-    /// Rewrites a save from the product page you gave (Add Product Link, or a link typed where you say which
-    /// product it is): the page's name, price and picture, details read by your AI. Returns what went wrong,
-    /// or nil when it worked (a toast with Undo says what changed).
-    func rewriteProduct(_ save: Save, from link: String) async -> String? {
-        guard let lib = library else { return "The library isn't ready yet. Try again." }
+    /// Rewrites a save from the product page you gave, compared with what was saved: the page's name, price
+    /// and pictures (the post's own kept behind them), details read by your AI. `problem` says what went
+    /// wrong, or is nil when it worked (a toast with Undo says what changed); `related` are other saves from the
+    /// same shop that could be filled in the same way.
+    func rewriteProduct(_ save: Save, from link: String) async -> ProductRewrite {
+        guard let lib = library else { return ProductRewrite(problem: "The library isn't ready yet. Try again.") }
         do {
             let r = try await lib.linkProduct(save.id, link: link, rewrite: true)
-            guard r.ok else { return r.error ?? "Couldn't read that page." }
+            guard r.ok else { return ProductRewrite(problem: r.error ?? "Couldn't read that page.") }
             Haptic.settled()
             refresh()
             dealsChanged += 1
@@ -864,6 +852,7 @@ extension LibraryModel {
             } else if !(r.aiError ?? "").isEmpty {
                 said += ". Your AI didn't answer, so only the page's own details were used."
             }
+            if r.unlike == true { said += ". It doesn't look like the post, so check it." }
             if let id = r.logId {
                 show(said) { @MainActor in
                     try? await lib.undoAI([id])
@@ -873,9 +862,32 @@ extension LibraryModel {
             } else {
                 show("Already up to date with \(site)")
             }
-            return nil
+            return ProductRewrite(problem: nil, site: site, related: r.related ?? [], unlike: r.unlike == true)
         } catch {
-            return error.localizedDescription
+            return ProductRewrite(problem: error.localizedDescription)
+        }
+    }
+
+    /// Reads those other saves from the same shop again, each from its own link (nothing you wrote is replaced).
+    func refreshProducts(_ ids: [String], site: String) async {
+        guard let lib = library, !ids.isEmpty else { return }
+        do {
+            let r = try await lib.refreshProducts(ids)
+            refresh()
+            dealsChanged += 1
+            var said = r.updated == 0 ? "Couldn't update the others from \(site)." : "Updated \(r.updated) more from \(site)"
+            if r.updated > 0, r.failed > 0 { said += ". \(r.failed) couldn't be read." }
+            if r.logIds.isEmpty {
+                show(said)
+            } else {
+                show(said) { @MainActor in
+                    try? await lib.undoAI(r.logIds)
+                    self.refresh()
+                    self.dealsChanged += 1
+                }
+            }
+        } catch {
+            show("Couldn't update the others. Try again.")
         }
     }
 

@@ -484,6 +484,15 @@
         return { ok: false, error: String((e && e.message) || e) || 'Something went wrong.' };
       }
     },
+    // After you gave one product page: read the other thin saves from the same shop again from their own links
+    // (understand.js refreshProducts). { ok, updated, failed, logIds } for Undo.
+    async refreshProducts(ids) {
+      try {
+        return await K.understand.refreshProducts(store, ids, { fetchPage: viaNative('fetchAskedPage'), loadImage: viaNative('loadAskedImage') });
+      } catch (e) {
+        return { ok: false, updated: 0, failed: (ids || []).length, logIds: [], error: String((e && e.message) || e) };
+      }
+    },
     // Optional AI is on with a key: your provider backs Apple Intelligence up.
     async aiBackupReady() {
       const settings = await store.getSettings();

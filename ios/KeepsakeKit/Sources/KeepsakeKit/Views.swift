@@ -127,6 +127,23 @@ public struct ProductLink: Decodable, Sendable {
     public let title: String?
     public let price: String?
     public let logId: String?
+    /// The page doesn't look like what the post was about (no word in common): worth a second look.
+    public let unlike: Bool?
+    /// Other saves from the same shop that are thin or were never read from their page.
+    public let related: [Related]?
+
+    public struct Related: Decodable, Sendable, Hashable, Identifiable {
+        public let id: String
+        public let title: String
+    }
+}
+
+/// What reading those other saves again did; `logIds` undo it.
+public struct ProductRefresh: Decodable, Sendable {
+    public let ok: Bool
+    public let updated: Int
+    public let failed: Int
+    public let logIds: [String]
 }
 
 /// The Wish List (shared/wishlist.js): everything still to buy, from every collection and Review, with the
@@ -205,6 +222,11 @@ extension Library {
 
     /// One save's Wish List row, for its own page. Nothing is looked up.
     public func wishRow(_ id: String) async throws -> WishList.One { try await prepare(); return try await core.call("views.wishRow", [id], as: WishList.One.self) }
+
+    /// Reads other thin saves from the same shop again, each from its own link (Undo with `undoAI(logIds)`).
+    public func refreshProducts(_ ids: [String]) async throws -> ProductRefresh {
+        try await core.call("views.refreshProducts", [ids], as: ProductRefresh.self)
+    }
 
     /// Add product link: the store page you paste becomes this save's shop page. Read once, without
     /// cookies.

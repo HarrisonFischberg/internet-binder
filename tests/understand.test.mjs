@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import 'fake-indexeddb/auto';
 import { undoFixes } from '../keepsake/src/shared/aiFix.js';
-import { planUnderstanding, pageText, pagesToRead, contextFor, statedShare, understandItem, productFromHtml, planProduct, planTitle, titlePicture, planRecipe, recipeFromHtml, thinRecipe, wantsWebRecipe, recipeLink, recipePageText, importRecipeFromLink, linkProductPage } from '../keepsake/src/shared/understand.js';
+import { planUnderstanding, pageText, pagesToRead, contextFor, statedShare, understandItem, productFromHtml, planProduct, planTitle, titlePicture, planRecipe, recipeFromHtml, thinRecipe, wantsWebRecipe, recipeLink, recipePageText, importRecipeFromLink, linkProductPage, refreshProducts } from '../keepsake/src/shared/understand.js';
 import { understandWithAI, understandProductWithAI, understandTitleWithAI, findRecipeWithAI } from '../keepsake/src/ai/provider.js';
 import { sanitizeDetails } from '../keepsake/src/shared/kinds.js';
 import { createStore, memoryRecordBackend } from '../keepsake/src/shared/storage.js';
@@ -515,7 +515,8 @@ test('linkProductPage rewrite: a link where you say which product it is rebuilds
     r = await linkProductPage(store, it.id, 'brewhaus.example.com/mug', { fetchPage: async () => page, rewrite: true });
     assert.deepEqual([r.ok, r.ai, r.aiError], [true, true, '']);
     assert.match(bodies[0], /Hand-thrown stoneware/);
-    assert.doesNotMatch(bodies[0], /obsessed with this mug/);
+    // The post's words go along as context the page can overrule, never as the product itself.
+    assert.match(bodies[0], /Caption \(from the post, may be wrong\): obsessed with this mug/);
     saved = await store.getItem(it.id);
     assert.deepEqual([saved.title, saved.details.summary, saved.details.features, saved.details.category, saved.details.specs.map((x) => x.label)], ['Stoneware Mug 12 oz', 'A hand-thrown stoneware mug.', ['Dishwasher safe'], 'mug', ['Capacity']]);
 
@@ -601,4 +602,24 @@ test("linkProductPage: the page's picture is fetched and kept on the device, not
   await linkProductPage(store, it.id, 'https://brewhaus.example.com/mug', { fetchPage: async () => page, loadImage: async (u) => { asked.push(u); return 'data:image/jpeg;base64,AAAA'; } });
   assert.deepEqual(asked, ['https://cdn.brewhaus.example.com/mug.jpg']);
   assert.equal((await store.getItem(it.id)).image, 'data:image/jpeg;base64,AAAA');
+});
+
+test('providing product details: a mismatch is flagged, and thin saves from the same shop are offered and refreshed', async () => {
+  const store = await linkStore();
+  const mk = (n) => `<html><head><meta property="og:site_name" content="Brewhaus"><script type="application/ld+json">${JSON.stringify({ '@type': 'Product', name: n, brand: { name: 'Brewhaus' }, offers: { price: '24.00', priceCurrency: 'USD' } })}</script></head></html>`;
+  const it = await store.addItem(post('obsessed with this kettle ☕ #coffee', { id: 'k1', kind: 'link', collectionId: null, image: 'https://cdn.example.com/post.jpg' }));
+  const thin = await store.addItem(post('that mug', { id: 'k2', kind: 'link', collectionId: null, url: 'https://brewhaus.example.com/mug-2' }));
+  await store.addItem(post('Mug', { id: 'k3', kind: 'product', collectionId: null, price: 9, url: 'https://brewhaus.example.com/mug-3' }));
+  await store.updateItem('k3', { image: 'https://x/y.jpg', details: { brand: 'Brewhaus', source: 'page' } }, { by: 'ai' });
+  const other = await store.addItem(post('lamp', { id: 'k4', kind: 'link', collectionId: null, url: 'https://lamps.example.com/a' }));
+  const r = await linkProductPage(store, it.id, 'brewhaus.example.com/mug', { fetchPage: async () => mk('Stoneware Mug 12 oz'), rewrite: true });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.unlike, true, JSON.stringify(r)); // a kettle post, a mug page: no word in common
+  assert.deepEqual(r.related.map((x) => x.id), [thin.id]); // same shop and thin: not the finished one, not another shop
+  assert.equal((await store.getItem(it.id)).image, 'https://cdn.example.com/post.jpg'); // the page had no picture: the post's stays
+  const out = await refreshProducts(store, [thin.id], { fetchPage: async () => mk('Stoneware Mug 8 oz') });
+  assert.deepEqual([out.updated, out.failed, out.logIds.length], [1, 0, 1]);
+  const got = await store.getItem(thin.id);
+  assert.deepEqual([got.kind, got.price], ['product', 24]);
+  assert.equal((await store.getItem(other.id)).kind, 'link');
 });

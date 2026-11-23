@@ -34,7 +34,7 @@
 // from its text, and fills in the same save, labelled "Recipe from <site>" with the link.
 
 import { uid, nowIso, decodeEntities, parsePrice, prettyRetailer, hostnameOf, formatPrice } from './util.js';
-import { isSocialHost } from './categorizer.js';
+import { isSocialHost, learnKindFromCorrection } from './categorizer.js';
 import { guessTopics } from './topics.js';
 import { mentionsFood, isWorkoutPost, kindOf, kindInfo, hasOwnView, kindChangePatch, sanitizeDetails, genericTitle, isPostSave, recipeFromSchema, placeFromSchema, titleSite } from './kinds.js';
 import { fillMissing } from './lookups.js';
@@ -631,7 +631,9 @@ export async function linkProductPage(store, id, link, { fetchPage = async () =>
       try {
         // The page is the truth here, not the post it was saved from: no caption, no thumbnail.
         ai = await understandProductWithAI({
-          title: page?.name || read?.title || current.title || '', description: read?.description || '', site: read?.siteName || prettyRetailer(hostnameOf(url)),
+          title: page?.name || read?.title || current.title || '', description: read?.description || '',
+          // What the post said stays context ("may be wrong"): the page wins on facts, the post can settle which variant.
+          caption: current.instagram?.caption || current.description || '', creator: current.instagram?.username || '', site: read?.siteName || prettyRetailer(hostnameOf(url)),
           url, price: page && page.price !== null ? formatPrice(page.price, page.currency) || String(page.price) : '',
           pages: html ? [{ url, text: pageText(html) }] : [], image: '',
           // The page's text is in hand: nothing is searched, so the answer can't wander to another product.
@@ -653,9 +655,60 @@ export async function linkProductPage(store, id, link, { fetchPage = async () =>
   if (!changes.length) return { ok: true, site, read: !!page, ai: rebuild && !!ai && ai.confidence >= PRODUCT_CONFIDENCE, aiError, title: latest.title, price: '', logId: null, same: true };
   const before = Object.fromEntries([...LOGGED, 'deals', 'dealSkip', 'wishName'].filter((f) => f in patch).map((f) => [f, latest[f] === undefined ? null : latest[f]]));
   await store.updateItem(id, patch, { by: 'ai' });
+  const unlike = rewrite && rebuild && !!page && postWords(latest).size >= 3 && sharedWords(postWords(latest), wordsOf(`${page.name || ''} ${page.brand || ''}`)) === 0;
+  await learnFromProductLink(store, latest, kindOf(latest));
+  const related = await staleOnSameShop(store, id, url);
   const logId = uid();
   await store.appendAiLog([{ id: logId, runId: `link-product-${id}`, at: nowIso(), itemId: id, itemTitle: patch.title || current.title, changes, before, after: patch, reason: ai?.reason || `From the store page you added (${site}).`, undone: false }]);
-  return { ok: true, site, read: !!page, ai: rebuild && !!ai && ai.confidence >= PRODUCT_CONFIDENCE, aiError, title: patch.title || latest.title, price: 'price' in patch ? formatPrice(patch.price, patch.currency) || String(patch.price) : '', logId };
+  return { ok: true, site, read: !!page, ai: rebuild && !!ai && ai.confidence >= PRODUCT_CONFIDENCE, aiError, title: patch.title || latest.title, price: 'price' in patch ? formatPrice(patch.price, patch.currency) || String(patch.price) : '', logId, unlike, related };
+}
+
+// --- What the app learns from a product page you gave --------------------------------------------------
+
+const STOP = new Set(['the', 'and', 'for', 'with', 'from', 'this', 'that', 'new', 'shop', 'buy', 'now', 'just', 'link', 'bio', 'your', 'you', 'our', 'out']);
+const wordsOf = (t) => new Set(String(t || '').toLowerCase().normalize('NFKD').replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter((w) => w.length >= 3 && !STOP.has(w)));
+const postWords = (item) => wordsOf(`${item.title || ''} ${item.instagram?.caption || ''}`);
+const sharedWords = (a, b) => { let n = 0; for (const w of a) if (b.has(w)) n++; return n; };
+
+// You told the app this post is a product: its words teach future posts like it to land as products too.
+async function learnFromProductLink(store, item, fromKind) {
+  if (fromKind === 'product' || !store.getPrefs || !store.setPrefs) return;
+  try { await store.setPrefs(learnKindFromCorrection(item, fromKind, 'product', await store.getPrefs())); } catch { /* learning is a bonus */ }
+}
+
+// Other saves from the same shop that are thin or never read from their page, each with a link of its own
+// to read again: what the app offers to fill in after you gave it one page.
+export async function staleOnSameShop(store, id, url, limit = 12) {
+  const shop = siteKey(url);
+  if (!shop || !store.getItems) return [];
+  const out = [];
+  for (const c of await store.getItems()) {
+    if (c.id === id || c.deletedAt || c.purchased || hasOwnView(kindOf(c))) continue;
+    const link = c.details?.shopUrl || c.url;
+    if (!link || siteKey(link) !== shop || SOCIAL.test(hostOf(link))) continue;
+    const d = c.details || {};
+    const thin = kindOf(c) !== 'product' || c.price == null || !c.image || !['page', 'you'].includes(d.source || '');
+    if (thin) out.push({ id: c.id, title: c.title || prettyRetailer(shop) });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+// Reads each of those saves again from its own link, filling what is missing (never rewriting what you
+// wrote). One log entry per save, so Undo can take them all back.
+export async function refreshProducts(store, ids, opts = {}) {
+  let updated = 0;
+  let failed = 0;
+  const logIds = [];
+  for (const id of ids || []) {
+    const item = await store.getItem(id);
+    const link = item && (item.details?.shopUrl || item.url);
+    if (!link) { failed++; continue; }
+    const r = await linkProductPage(store, id, link, { ...opts, rewrite: false });
+    if (!r.ok || r.read === false) failed++;
+    else if (r.logId) { updated++; logIds.push(r.logId); }
+  }
+  return { ok: true, updated, failed, logIds };
 }
 
 // A link's site, for telling whether two addresses are the same shop ("www." aside).
@@ -734,6 +787,8 @@ export function planLinkedProduct(item, url, page = null, { ai = null, rewrite =
   }
   if (page?.image && (!item.image || (rewrite && page.image !== item.image))) {
     patch.image = page.image;
+    // The post's own picture stays in the gallery behind the store's.
+    if (rewrite) patch.images = [page.image, ...[...(item.images || []), item.image].filter((p, i, a) => p && p !== page.image && a.indexOf(p) === i)].slice(0, 6);
     changes.push({ field: 'picture', from: item.image ? 'the old picture' : 'none', to: site });
   }
   if (rewrite && item.wishName && changes.length) patch.wishName = '';
