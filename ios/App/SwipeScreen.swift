@@ -14,6 +14,8 @@ struct SwipeSession: Codable, Equatable {
         var before: String?
         /// Skipped: left as it is for now. It comes up again the next time you play.
         var skipped: Bool?
+        /// Taken off the Wish List and left where it is (not something to buy).
+        var offList: Bool?
     }
     /// "Wish List", or the collection's name.
     var title: String
@@ -31,7 +33,8 @@ struct SwipeSession: Codable, Equatable {
     /// Which library this belongs to (UI tests open a fresh one each launch).
     var library = SwipeSession.libraryName
 
-    var trashed: Int { steps.count(where: { !$0.kept && $0.before == nil && $0.skipped != true }) }
+    var trashed: Int { steps.count(where: { !$0.kept && $0.before == nil && $0.skipped != true && $0.offList != true }) }
+    var offList: Int { steps.count(where: { $0.offList == true }) }
     var skipped: Int { steps.count(where: { $0.skipped == true }) }
     var moved: Int { steps.count(where: { $0.before != nil }) }
     var total: Int { queue.count + steps.count }
@@ -138,6 +141,24 @@ extension LibraryModel {
         return await swipeMove(id, to: c.id)
     }
 
+    /// Off the Wish List: for a save that isn't something to buy but belongs where it is. It stays in its
+    /// collection, leaves the Wish List (Hidden there has Put back) and the run moves on.
+    func swipeOffWishList(_ id: String) async -> Bool {
+        guard let library, swipe?.queue.contains(id) == true else { return false }
+        do { try await library.setWishHidden([id], true) } catch {
+            failed("Couldn't take it off the Wish List. Try again.")
+            return false
+        }
+        guard var s = swipe, let i = s.queue.firstIndex(of: id) else { return true }
+        s.queue.remove(at: i)
+        s.steps.append(.init(id: id, kept: false, offList: true))
+        swipe = s
+        swipeKept.insert(id)
+        Haptic.dropped()
+        dealsChanged += 1
+        return true
+    }
+
     /// Skip: not now. The card leaves this run untouched and comes up again the next time you play.
     func swipeSkip(_ id: String) {
         guard var s = swipe, let i = s.queue.firstIndex(of: id) else { return }
@@ -153,6 +174,10 @@ extension LibraryModel {
         guard let last = swipe?.steps.last else { return }
         if last.skipped == true {
             // Nothing happened to the save: it only comes back on top.
+        } else if last.offList == true {
+            do { try await library?.setWishHidden([last.id], false) } catch { return failed("Couldn't put it back. Try again.") }
+            swipeKept.remove(last.id)
+            dealsChanged += 1
         } else if let before = last.before {
             guard let library, let was = try? JSONSerialization.jsonObject(with: Data(before.utf8)) as? [String: Any] else { return }
             do { _ = try await library.core.call("store.updateItem", [last.id, was, ["by": "undo"]]) } catch { return failed("Couldn't put it back. Try again.") }
@@ -330,7 +355,9 @@ struct SwipeScreen: View {
         }
         .sheet(item: $editing) { EditSaveSheet(save: $0) }
         .sheet(item: $placing) { save in
-            SwipeMoveSheet(save: save) { destination, new in move(save, to: destination, new: new) }
+            SwipeMoveSheet(save: save, offWishList: session.title == SwipeSession.wishList ? { offWishList(save) } : nil) { destination, new in
+                move(save, to: destination, new: new)
+            }
         }
         .task { await model.loadDestinations() }
         // A run restored after iOS closed the app: nothing left of it (every save gone meanwhile) ends it.
@@ -453,6 +480,21 @@ struct SwipeScreen: View {
         }
     }
 
+    /// Not something to buy: off the Wish List, still in its collection.
+    private func offWishList(_ save: Save) {
+        guard !moving, leaving == nil else { return }
+        withAnimation(KSMotion.or(.easeIn(duration: 0.2), reduce: reduce)) { moving = true }
+        Task {
+            let done = await model.swipeOffWishList(save.id)
+            moving = false
+            guard done else { return }
+            let home = model.destinations.first { $0.value == save.collectionId }?.label
+            let said = home.map { "Off your Wish List. Still in \($0)." } ?? "Off your Wish List. Still in your library."
+            model.show(said)
+            UIAccessibility.post(notification: .announcement, argument: said)
+        }
+    }
+
     private func move(_ save: Save, to destination: String, new: Bool = false) {
         guard !moving, leaving == nil else { return }
         withAnimation(KSMotion.or(.easeIn(duration: 0.2), reduce: reduce)) { moving = true }
@@ -556,6 +598,10 @@ struct SwipeScreen: View {
             list.append(SwipeAction(id: "swipe.fix", title: "Fix with AI", symbol: "sparkles", busyTitle: "Fixing…",
                                     busy: fixing == save.id, disabled: busy || model.aiRun != nil,
                                     hint: "Your AI reads this save again and fills in what's missing or wrong. You can undo it.") { fix(save) })
+        }
+        if session.title == SwipeSession.wishList {
+            list.append(SwipeAction(id: "swipe.offList", title: "Take off the Wish List", symbol: "eye.slash", disabled: busy,
+                                    hint: "For something you don't plan to buy. It stays in its collection.") { offWishList(save) })
         }
         list.append(SwipeAction(id: "swipe.edit", title: "Edit title or note", symbol: "pencil", disabled: busy, hint: "") { editing = save })
         return list
@@ -758,6 +804,7 @@ private struct SwipeKept: View {
         if finished || k > 0 { parts.append("Kept \(k).") }
         if m > 0 { parts.append("Moved \(m) somewhere else.") }
         if x > 0 { parts.append("Moved \(x) to the Trash.") }
+        if session.offList > 0 { parts.append("Took \(session.offList) off the Wish List.") }
         if later > 0 { parts.append("Skipped \(later) for next time.") }
         if left > 0 { parts.append("\(left) left.") }
         return parts.joined(separator: " ")
@@ -767,6 +814,8 @@ private struct SwipeKept: View {
 /// Move to: every collection (A to Z, with search), a field to name a new one, and the Lifestyle views.
 private struct SwipeMoveSheet: View {
     let save: Save
+    /// In a run of the Wish List: takes the save off that list and leaves it where it is.
+    var offWishList: (() -> Void)?
     /// Where it goes: a destination's value, or the name of a collection to make first.
     let move: (_ destination: String, _ new: Bool) -> Void
     @Environment(LibraryModel.self) private var model
@@ -784,12 +833,25 @@ private struct SwipeMoveSheet: View {
         let q = query.trimmingCharacters(in: .whitespaces)
         return q.isEmpty ? list : list.filter { $0.label.localizedCaseInsensitiveContains(q) }
     }
+    /// The collection it's in now.
+    private var here: String? { model.destinations.first { $0.value == save.collectionId }?.label }
     private func isHere(_ d: Destination) -> Bool { d.value == save.collectionId || d.value == "kind:\(save.kind)" }
 
     var body: some View {
         let found = matching(collections), kinds = matching(lifestyle)
         NavigationStack {
             List {
+                if query.isEmpty, let offWishList {
+                    Section {
+                        Button("Take off the Wish List", systemImage: "eye.slash") {
+                            dismiss()
+                            offWishList()
+                        }
+                        .accessibilityIdentifier("swipe.offListRow")
+                    } footer: {
+                        Text(here.map { "For something you don't plan to buy. It stays in \($0)." } ?? "For something you don't plan to buy. It stays where it is.")
+                    }
+                }
                 if query.isEmpty {
                     Section("New collection") {
                         HStack(spacing: 12) {

@@ -79,6 +79,36 @@ final class SwipeModeTests: XCTestCase {
         XCTAssertNotEqual(app.staticTexts["swipe.title"].firstMatch.label, first)
     }
 
+    /// A save that isn't something to buy comes off the Wish List from Play and stays in its collection;
+    /// Undo puts it back on the list.
+    func testTakeACardOffTheWishListAndKeepIt() {
+        let app = launch()
+        play(app)
+        let title = app.staticTexts["swipe.title"].firstMatch.label
+        app.buttons["swipe.move"].tap()
+        let off = app.buttons["swipe.offListRow"]
+        XCTAssertTrue(off.waitForExistence(timeout: 3))
+        shot("swipe-off-list")
+        off.tap()
+        XCTAssertTrue(app.navigationBars["2 of 4"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Off your Wish List. Still in'")).firstMatch.waitForExistence(timeout: 3))
+        app.buttons["swipe.undo"].tap()
+        XCTAssertTrue(app.navigationBars["1 of 4"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["swipe.title"].firstMatch.label, title)
+        app.buttons["swipe.move"].tap()
+        XCTAssertTrue(off.waitForExistence(timeout: 3))
+        off.tap()
+        XCTAssertTrue(app.navigationBars["2 of 4"].waitForExistence(timeout: 5))
+        for _ in 0..<3 { app.buttons["swipe.keep"].tap(); usleep(500_000) }
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Kept 3. Took 1 off the Wish List.'")).firstMatch.waitForExistence(timeout: 5))
+        app.buttons["swipe.done"].tap()
+        // Off the list, and still a save: it's under Hidden with Put back.
+        XCTAssertTrue(app.staticTexts["3 things to buy, from all your collections."].waitForExistence(timeout: 5))
+        let hidden = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'wishList.hidden' OR label BEGINSWITH 'Hidden (1)'")).firstMatch
+        for _ in 0..<5 where !hidden.exists { app.swipeUp() }
+        XCTAssertTrue(hidden.waitForExistence(timeout: 3))
+    }
+
     /// Skip leaves a card for later: it goes without being kept or trashed, Undo brings it back, and it is
     /// first again the next time you play.
     func testSkipLeavesACardForNextTime() {
