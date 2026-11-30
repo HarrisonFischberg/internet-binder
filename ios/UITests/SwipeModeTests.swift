@@ -88,6 +88,10 @@ final class SwipeModeTests: XCTestCase {
         app.buttons["swipe.move"].tap()
         let off = app.buttons["swipe.offListRow"]
         XCTAssertTrue(off.waitForExistence(timeout: 3))
+        // The top of the sheet says where it's saved, and the button names that collection.
+        let savedIn = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Saved in '")).firstMatch
+        XCTAssertTrue(savedIn.exists)
+        XCTAssertEqual(off.label, "Take off the Wish List, keep in " + savedIn.label.replacingOccurrences(of: "Saved in ", with: ""))
         shot("swipe-off-list")
         off.tap()
         XCTAssertTrue(app.navigationBars["2 of 4"].waitForExistence(timeout: 5))

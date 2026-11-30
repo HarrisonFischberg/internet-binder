@@ -647,7 +647,12 @@ private struct SwipeCard: View {
     @Environment(\.ks) private var t
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    private var from: String { [save.retailer, save.host].compactMap { $0 }.first { !$0.isEmpty } ?? "" }
+    /// "Example Shop · In AI": where it came from, and the collection it's saved in.
+    private var from: String {
+        let site = [save.retailer, save.host].compactMap { $0 }.first { !$0.isEmpty }
+        let home = model.destinations.first { $0.value == save.collectionId }.map { "In \($0.label)" }
+        return [site, home].compactMap { $0 }.joined(separator: " · ")
+    }
     private var deal: String { model.dealLines[save.id] ?? "" }
 
     var body: some View {
@@ -835,21 +840,37 @@ private struct SwipeMoveSheet: View {
     }
     /// The collection it's in now.
     private var here: String? { model.destinations.first { $0.value == save.collectionId }?.label }
+    /// The Lifestyle view it's in, for a save that isn't in a collection (a recipe, a place…).
+    private var kindHome: String? { model.destinations.first { $0.value == "kind:\(save.kind)" }?.label }
     private func isHere(_ d: Destination) -> Bool { d.value == save.collectionId || d.value == "kind:\(save.kind)" }
 
     var body: some View {
         let found = matching(collections), kinds = matching(lifestyle)
         NavigationStack {
             List {
-                if query.isEmpty, let offWishList {
+                // First of all: where it is now, so you can tell at a glance whether it already has a home.
+                if query.isEmpty {
                     Section {
-                        Button("Take off the Wish List", systemImage: "eye.slash") {
-                            dismiss()
-                            offWishList()
+                        Label {
+                            Text(here ?? kindHome ?? "Not in a collection yet").font(.headline).foregroundStyle(t.ink)
+                        } icon: {
+                            Image(systemName: here == nil && kindHome == nil ? "tray" : "folder.fill").foregroundStyle(t.ink)
                         }
-                        .accessibilityIdentifier("swipe.offListRow")
+                        .frame(minHeight: 30)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("Saved in \(here ?? kindHome ?? "no collection yet")")
+                        .accessibilityIdentifier("swipe.savedIn")
+                        if let offWishList {
+                            Button(here.map { "Take off the Wish List, keep in \($0)" } ?? "Take off the Wish List", systemImage: "eye.slash") {
+                                dismiss()
+                                offWishList()
+                            }
+                            .accessibilityIdentifier("swipe.offListRow")
+                        }
+                    } header: {
+                        Text("Saved in")
                     } footer: {
-                        Text(here.map { "For something you don't plan to buy. It stays in \($0)." } ?? "For something you don't plan to buy. It stays where it is.")
+                        if offWishList != nil { Text("Take it off for something you don't plan to buy. It stays where it is.") }
                     }
                 }
                 if query.isEmpty {
