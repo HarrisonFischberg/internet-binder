@@ -1,5 +1,3 @@
-This update fixes bugs.
+New in Play, when you go through your Wish List:
 
-- Two different Facebook videos, or two different Google Maps places, no longer count as the same save.
-- A workout goal you reached now shows the day you reached it in your own time zone.
-- Importing a backup keeps a workout goal even when its workout is a second copy of a link.
+- Take off the Wish List. For a save you like but don't plan to buy. It stays in its collection and leaves the Wish List. Tap Move, or the three dots on the card. Undo puts it back.
