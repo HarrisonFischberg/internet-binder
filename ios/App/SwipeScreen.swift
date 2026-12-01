@@ -391,7 +391,7 @@ struct SwipeScreen: View {
                 if abs(w) > far, abs(v.translation.width) > 40, (w > 0) == (v.translation.width > 0) { decide(save, keep: w > 0) }
                 else { withAnimation(KSMotion.or(KSMotion.settle, reduce: reduce)) { drag = .zero } }
             }
-        return SwipeCard(save: save, actions: actions(save), live: isTop)
+        return SwipeCard(save: save, actions: actions(save), shop: Self.shop(save), live: isTop)
             // The card underneath is there to look at only: VoiceOver and UI tests see the top one.
             .accessibilityHidden(!isTop)
             .overlay(alignment: .topLeading) { stamp("Keep", symbol: "checkmark", color: t.primary, on: t.onPrimary, tilt: -12, shown: isTop ? max(0, lean) : 0) }
@@ -578,6 +578,23 @@ struct SwipeScreen: View {
         return social ? nil : link
     }
 
+    /// Where a product's card goes to buy it, in one tap: the store page it has, else a web search for its name.
+    static func shop(_ save: Save) -> SwipeShop? {
+        guard save.kind == "product" else { return nil }
+        if let link = storePage(save), let url = URL(string: link) {
+            let named = [save.details?["shopName"]?.string, save.retailer, url.host()?.replacingOccurrences(of: "www.", with: "")]
+                .compactMap { $0 }.first { !$0.isEmpty }
+            return SwipeShop(title: named.map { "Open \($0)" } ?? "Open the store", symbol: "bag", url: url,
+                             hint: "Opens the product's page in your browser. This card is still here when you come back.")
+        }
+        // No store page (a post, say): the phone's own search, for the product's name.
+        let name = save.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, let query = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "x-web-search://?\(query)") else { return nil }
+        return SwipeShop(title: "Search the web", symbol: "magnifyingglass", url: url,
+                         hint: "Searches for this product's name in your browser. This card is still here when you come back.")
+    }
+
     /// The ways to put a card right, by what it is: the first two show on the card, the rest under More.
     private func actions(_ save: Save) -> [SwipeAction] {
         var list: [SwipeAction] = []
@@ -641,8 +658,11 @@ private struct SwipeCard: View {
     let save: Save
     /// The ways to put this card right; none for the one waiting underneath.
     let actions: [SwipeAction]
+    /// The store to buy it from, for a product.
+    var shop: SwipeShop?
     /// The card on top. The one underneath is laid out the same, but only to look at.
     var live = true
+    @Environment(\.openURL) private var openURL
     @Environment(LibraryModel.self) private var model
     @Environment(\.ks) private var t
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -676,6 +696,18 @@ private struct SwipeCard: View {
                 if let about = save.description, !about.isEmpty, !typeSize.isAccessibilitySize {
                     Text(about).font(.subheadline).foregroundStyle(t.inkMuted).lineLimit(3).padding(.top, 2)
                 }
+                if let shop {
+                    Button { openURL(shop.url) } label: {
+                        Label(shop.title, systemImage: shop.symbol)
+                            .font(.subheadline.weight(.semibold)).lineLimit(1)
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                    }
+                    .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).tint(t.accentForWhiteGlyph)
+                    .padding(.top, 8)
+                    .accessibilityHint(shop.hint)
+                    .accessibilityIdentifier(live ? "swipe.shop" : "")
+                    .accessibilityHidden(!live)
+                }
                 if !actions.isEmpty {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 10) { fixes(shown: 2) }
@@ -692,6 +724,14 @@ private struct SwipeCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .accessibilityIdentifier(live ? "swipe.card" : "")
     }
+}
+
+/// The button that opens a product's store page (or a search for it) from its card.
+struct SwipeShop {
+    let title: String
+    let symbol: String
+    let url: URL
+    let hint: String
 }
 
 /// One way to put a card right (Update from its page, Add URL, Fix with AI, Edit).

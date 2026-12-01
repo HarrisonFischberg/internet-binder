@@ -36,6 +36,9 @@ final class SwipeModeTests: XCTestCase {
     func testKeepTrashUndoAndOpenWhatWasKept() {
         let app = launch()
         play(app)
+        // A product's card opens its store in one tap.
+        XCTAssertTrue(app.buttons["swipe.shop"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["swipe.shop"].label.hasPrefix("Open "), app.buttons["swipe.shop"].label)
         shot("swipe-card")
         app.buttons["swipe.keep"].tap()
         XCTAssertTrue(app.navigationBars["2 of 4"].waitForExistence(timeout: 3))
