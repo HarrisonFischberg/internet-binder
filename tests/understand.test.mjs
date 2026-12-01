@@ -193,6 +193,14 @@ test('planProduct: unsure, no page, or your own edits: only what is safe changes
   assert.equal(shopSave.patch.title, undefined, 'a shop page\'s own title stays');
 });
 
+test('planProduct: the provider says it is not a thing to buy, so nothing is made of it', () => {
+  const trip = found({ buyable: false, name: '', listing: null, category: 'travel destination', summary: 'A road through a valley.' });
+  assert.deepEqual(planProduct(igPost(), trip, null), { patch: {}, changes: [] });
+  const link = { id: 'l1', type: 'product', kind: 'link', title: 'A road trip loop', url: 'https://blog.example/loop', host: 'blog.example', collectionId: 'roadtrip', price: null, details: {}, userFields: [] };
+  assert.deepEqual(planProduct(link, trip, null), { patch: {}, changes: [] }, 'being in a collection does not make it a product');
+  assert.equal(planProduct(link, found(), null).patch.kind, 'product');
+});
+
 test('understandItem: a post of a product is read from its picture, searched, and filled from its shop page', async () => {
   const kv = {};
   const store = createStore({ get: async (k) => Object.fromEntries((Array.isArray(k) ? k : [k]).filter((x) => x in kv).map((x) => [x, kv[x]])), set: async (o) => Object.assign(kv, o), remove: async () => {}, clear: async () => {}, onChanged: () => () => {} }, memoryRecordBackend());

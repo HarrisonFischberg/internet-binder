@@ -174,6 +174,16 @@
 
   // What the screens list, decided by Chrome's own functions (the dashboard does the same).
   const K = KeepsakeCore;
+
+  // Once per device: posts an older version made into products by a guess, which you have since taken off
+  // the Wish List, become plain posts again (wishlist.js undoWishStamps; Undo is in the change log).
+  globalThis.undoWishStamps = async () => {
+    const key = 'keepsake_ios_wish_stamps';
+    if ((await store.backend.get([key]))[key]) return 0;
+    const n = await K.wishlist.undoWishStamps(store);
+    await store.backend.set({ [key]: new Date().toISOString() });
+    return n;
+  };
   const withFact = (i) => ({ ...i, fact: factOf(i) });
   const money = (n, cur) => K.util.formatPrice(n, cur) || String(n);
   // One save as the Wish List (and the save's own page) shows it: prices are formatted here so the

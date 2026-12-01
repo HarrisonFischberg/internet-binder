@@ -446,3 +446,37 @@ test('a card says the lowest trusted price only when it beats what you saved it 
   assert.equal(dealLine(product(), now), '');
   assert.equal(dealLine(null, now), '');
 });
+
+// --- Posts an older version made into products by a guess --------------------------------------------
+
+const stamped = (extra = {}) => makeItem({ id: 's1', type: 'instagram', kind: 'product', title: 'Not a product: quote graphic', originalTitle: 'The spark you are chasing', url: 'https://www.instagram.com/reel/AAA/', collectionId: 'rel', price: null, wishHidden: true, understoodAt: '2026-10-21T03:33:12Z', details: { category: 'not a product (quote graphic)', summary: 'A quote graphic.', source: 'ai' }, instagram: { caption: 'The spark you are chasing' }, ...extra });
+
+test('wishStampToUndo: only a guessed product post you took off the list, with nothing that says where to buy it', async () => {
+  const { wishStampToUndo } = await import('../keepsake/src/shared/wishlist.js');
+  assert.equal(wishStampToUndo(stamped()), true);
+  assert.equal(wishStampToUndo(stamped({ wishHidden: false })), false, 'still on the Wish List: yours to decide');
+  assert.equal(wishStampToUndo(stamped({ userFields: ['kind'] })), false, 'you said it is a product');
+  assert.equal(wishStampToUndo(stamped({ price: 40, currency: 'USD' })), false, 'it has a price');
+  assert.equal(wishStampToUndo(stamped({ details: { shopUrl: 'https://shop.example/x', source: 'ai' } })), false, 'it has a shop link');
+  assert.equal(wishStampToUndo(stamped({ details: { brand: 'Mine', source: 'you' } })), false, 'details you wrote');
+  assert.equal(wishStampToUndo(stamped({ deletedAt: '2026-11-30T00:00:00Z' })), false);
+  assert.equal(wishStampToUndo(product({ wishHidden: true, price: null })), false, 'a save from a shop page is a product');
+});
+
+test('undoWishStamps: they become posts again in their collection, logged so Undo puts the card back', async () => {
+  const { undoWishStamps } = await import('../keepsake/src/shared/wishlist.js');
+  const { undoFixes } = await import('../keepsake/src/shared/aiFix.js');
+  const store = await newStore();
+  const { id } = await store.addItem(stamped());
+  const keep = await store.addItem(stamped({ id: 's2', url: 'https://www.instagram.com/reel/BBB/', wishHidden: false, title: 'Area rug' }));
+  assert.equal(await undoWishStamps(store), 1);
+  const after = await store.getItem(id);
+  assert.deepEqual([after.kind, after.title, after.collectionId, after.wishHidden, after.details], ['link', 'The spark you are chasing', 'rel', true, {}]);
+  assert.ok(after.understoodAt, 'not sent to AI again');
+  assert.equal(onWishList({ ...after, wishHidden: false }), false);
+  assert.equal((await store.getItem(keep.id)).kind, 'product', 'what you kept is untouched');
+  assert.equal(await undoWishStamps(store), 0, 'nothing left the second time');
+  await undoFixes(store, await store.getAiLog());
+  const back = await store.getItem(id);
+  assert.deepEqual([back.kind, back.title, back.details.source], ['product', 'Not a product: quote graphic', 'ai']);
+});

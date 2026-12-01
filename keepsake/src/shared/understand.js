@@ -782,6 +782,9 @@ export function planProduct(item, ai, page = null) {
   const current = kindOf(item);
   const patch = {};
   const changes = [];
+  // The provider says it isn't a thing to buy (a trip, advice, a joke): nothing is made of it. Being in a
+  // collection, or a first read's guess, is not enough to call a save a product over that answer.
+  if (ai.buyable === false) return { patch, changes };
   if (current !== 'product' && !mine.has('kind') && !hasOwnView(current)) {
     patch.kind = 'product';
     changes.push({ field: 'kind', from: kindInfo(current).label, to: kindInfo('product').label });
