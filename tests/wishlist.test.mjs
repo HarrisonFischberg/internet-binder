@@ -480,3 +480,9 @@ test('undoWishStamps: they become posts again in their collection, logged so Und
   const back = await store.getItem(id);
   assert.deepEqual([back.kind, back.title, back.details.source], ['product', 'Not a product: quote graphic', 'ai']);
 });
+
+test('wishStampToUndo: a read that named a brand found a real thing, unless it says it is not a product', async () => {
+  const { wishStampToUndo } = await import('../keepsake/src/shared/wishlist.js');
+  assert.equal(wishStampToUndo(stamped({ title: 'Bathhaus Pole Shower Caddy', details: { brand: 'Bathhaus', category: 'shower caddy', source: 'ai' } })), false);
+  assert.equal(wishStampToUndo(stamped({ title: 'Havasu Falls', details: { brand: 'Havasupai Tribe', category: 'Travel destination', summary: 'A waterfall, not a purchasable product.', source: 'ai' } })), true);
+});

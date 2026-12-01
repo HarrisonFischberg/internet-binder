@@ -1064,7 +1064,7 @@ function productAnswer(parsed, seen) {
     reason: cut(parsed?.reason, 200),
     searched: !!seen,
     // False only when the provider says so: this isn't a thing to buy (understand.js planProduct leaves it alone).
-    buyable: parsed?.buyable !== false,
+    buyable: parsed?.buyable !== false && String(parsed?.buyable).toLowerCase() !== 'false',
   };
 }
 

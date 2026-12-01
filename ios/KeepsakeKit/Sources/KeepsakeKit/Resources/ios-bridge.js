@@ -180,6 +180,8 @@
   globalThis.undoWishStamps = async () => {
     const key = 'keepsake_ios_wish_stamps';
     if ((await store.backend.get([key]))[key]) return 0;
+    // An empty library (a new install before iCloud has brought the saves) waits for the next launch.
+    if (!(await store.getItems()).length) return 0;
     const n = await K.wishlist.undoWishStamps(store);
     await store.backend.set({ [key]: new Date().toISOString() });
     return n;
