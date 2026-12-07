@@ -810,6 +810,11 @@ const LEARNED_KINDS = new Set(['workout', 'place', 'media', 'book', 'recipe']);
 const isSocialPost = (p) => !!(p?.isInstagram || p?.instagram || isSocialHost(p?.host || hostOf(p?.url)));
 const hostOf = (url) => { try { return new URL(url).hostname; } catch { return ''; } };
 const KIND_MIN_SCORE = 2;
+// A word speaks for a kind only when most of what you taught it points there. "Move", "build" and "high"
+// turn up in workouts and in everything else, and used to pull a stock tip into Workouts; measured on the
+// scorecard (tools/qa/scorecard.mjs): wrong placements 10.5% -> 8.2% with no fewer right. The account is exempt.
+const KIND_WORD_SHARE = 0.75;
+const kindShare = (entry, kind) => (entry[kind] > 0 ? entry[kind] / Object.values(entry).reduce((sum, v) => sum + (v > 0 ? v : 0), 0) : 0);
 
 function teachKind(next, product, fromKind, toKind, inc) {
   for (const term of salientTerms(product)) {
@@ -844,7 +849,7 @@ export function learnedKindOf(product, prefs) {
     if ((g !== who && !learnable(g)) || !learned[g]) continue;
     for (const k of Object.keys(learned[g])) {
       const w = learnedWeight(learned[g], k);
-      if (!(w > 0)) continue;
+      if (!(w > 0) || (g !== who && kindShare(learned[g], k) < KIND_WORD_SHARE)) continue;
       score[k] = (score[k] || 0) + w;
       (why[k] ||= []).push([g, w]);
     }

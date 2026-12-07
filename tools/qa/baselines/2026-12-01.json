@@ -4,31 +4,31 @@
   "learnedFrom": 1082,
   "placed": {
     "saves": 305,
-    "right": 0.721,
-    "review": 0.174,
-    "wrong": 0.105
+    "right": 0.725,
+    "review": 0.193,
+    "wrong": 0.082
   },
   "checkedByYou": {
     "saves": 134,
     "right": 0.41,
-    "review": 0.373,
-    "wrong": 0.216
+    "review": 0.418,
+    "wrong": 0.172
   },
   "lifestyleViews": {
     "saves": 193,
     "right": 0.907,
-    "review": 0.062,
-    "wrong": 0.031
+    "review": 0.067,
+    "wrong": 0.026
   },
   "collections": {
     "saves": 112,
-    "right": 0.402,
-    "review": 0.366,
-    "wrong": 0.232
+    "right": 0.411,
+    "review": 0.411,
+    "wrong": 0.179
   },
   "picks": {
-    "waiting": 41,
-    "firstRight": 0.317,
-    "inTopThree": 0.415
+    "waiting": 46,
+    "firstRight": 0.304,
+    "inTopThree": 0.435
   }
 }
