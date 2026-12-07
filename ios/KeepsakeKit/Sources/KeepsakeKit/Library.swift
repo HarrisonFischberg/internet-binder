@@ -162,6 +162,9 @@ public final class Library: @unchecked Sendable {
         public var saves: [Save] = []
         /// Keyed like `Destination.value`: "kind:recipe", or a collection's id.
         public var counts: [String: Int] = [:]
+        /// The collections your newest saves went into, latest first, without repeats: you save in runs,
+        /// so the one you used last is often the next one you want (the Share Sheet's third tile).
+        public var recent: [String] = []
         public init() {}
     }
 
@@ -186,6 +189,13 @@ public final class Library: @unchecked Sendable {
         }
         for (kind, n) in try database.liveItemCounts(by: "kind", excluding: id) { shelf.counts["kind:\(kind)"] = n }
         for (collection, n) in try database.liveItemCounts(by: "collectionId", excluding: id) { shelf.counts[collection] = n }
+        shelf.recent = try database.pool.read { db in
+            try String.fetchAll(db, sql: """
+                SELECT collectionId FROM item
+                WHERE deletedAt IS NULL AND key IS NOT ? AND COALESCE(collectionId, '') != ''
+                GROUP BY collectionId ORDER BY MAX(createdAt) DESC LIMIT 3
+                """, arguments: [id])
+        }
         return shelf
     }
 
@@ -300,14 +310,23 @@ public final class Library: @unchecked Sendable {
         public var likely: [String] = []
     }
 
-    /// The homes to offer for a save the sorter wasn't sure about (the Share Sheet's three tiles): the
-    /// collections it ranked, then the places you file to most (a Lifestyle view or a collection, never
+    /// The homes to offer for a save the sorter wasn't sure about (the Share Sheet's three tiles): the two
+    /// collections it ranked highest, then the collection you used last, then the rest of its ranking,
+    /// your other recent ones and the places you file to most (a Lifestyle view or a collection, never
     /// an empty one), without repeats. Fewer than two is no choice, so that's none.
-    public static func picks(likely: [String], destinations: [Destination], counts: [String: Int], limit: Int = 3) -> [Destination] {
+    /// Measured on a real library (tools/qa, 2026-12-07): the right collection was on a tile for 20 of 46
+    /// saves waiting in Review with the ranking and most-used alone, and for 33 with the last-used one.
+    public static func picks(likely: [String], destinations: [Destination], counts: [String: Int], recent: [String] = [], limit: Int = 3) -> [Destination] {
         var out: [Destination] = []
-        for id in likely {
+        func add(_ id: String) {
             if let d = destinations.first(where: { $0.value == id }), !out.contains(d) { out.append(d) }
         }
+        let ranked = likely.filter { id in destinations.contains { $0.value == id } }
+        let lead = recent.isEmpty ? ranked.count : max(1, limit - 1)
+        ranked.prefix(lead).forEach(add)
+        if let last = recent.first { add(last) }
+        ranked.dropFirst(lead).forEach(add)
+        recent.dropFirst().forEach(add)
         let used = destinations.filter { (counts[$0.value] ?? 0) > 0 }.sorted {
             let a = counts[$0.value] ?? 0, b = counts[$1.value] ?? 0
             return a != b ? a > b : $0.label.localizedStandardCompare($1.label) == .orderedAscending

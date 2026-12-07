@@ -275,6 +275,26 @@ struct CaptureTests {
         // One home is no choice: the sheet keeps its two library cards.
         #expect(Library.picks(likely: [], destinations: all, counts: ["a": 2]).isEmpty)
         #expect(Library.picks(likely: [], destinations: all, counts: [:]).isEmpty)
+        // The collection you used last takes the third tile, after the sorter's two best.
+        #expect(Library.picks(likely: ["c", "a", "b"], destinations: all, counts: counts, recent: ["b", "a"]).map(\.value) == ["c", "a", "b"])
+        #expect(Library.picks(likely: ["c"], destinations: all, counts: counts, recent: ["b", "a"]).map(\.value) == ["c", "b", "a"])
+        // Already one of the sorter's two: no repeat, its third pick follows.
+        #expect(Library.picks(likely: ["c", "a", "b"], destinations: all, counts: counts, recent: ["a"]).map(\.value) == ["c", "a", "b"])
+        // Nothing to sort by: your recent collections, then the most used. One that is gone is skipped.
+        #expect(Library.picks(likely: [], destinations: all, counts: counts, recent: ["gone", "b"]).map(\.value) == ["b", "kind:recipe", "a"])
+    }
+
+    /// The Share Sheet's shelf names the collections your newest saves went into, latest first.
+    @Test func shelfListsRecentCollections() async throws {
+        let lib = try library()
+        let first = try await lib.createCollection(named: "Stocks")
+        let second = try await lib.createCollection(named: "Guitar")
+        for (n, c) in [first, second, first].enumerated() {
+            let r = try await lib.capture(product: Library.sharedProduct(url: "https://example.com/recent-\(n)", title: "Recent \(n)", text: nil))
+            try await lib.move([r.save!.id], to: c.id)
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(try lib.shelf().recent == [first.id, second.id])
     }
 
     /// A save the sorter can't place waits in Review and brings back the collections it weighed.
