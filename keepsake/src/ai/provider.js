@@ -213,7 +213,49 @@ function parseJsonBlock(s) {
       /* try next */
     }
   }
+  // Nearly JSON: a comma before the closing brace, a key without quotes, single quotes, a // note. The
+  // device's model writes these often (QA 2026-12-07: 78 of 115 filing answers), and each one used to
+  // be thrown away as "no usable answer".
+  for (const c of candidates) {
+    try {
+      return JSON.parse(repairJson(c));
+    } catch {
+      /* try next */
+    }
+  }
   return null;
+}
+
+// Rewrites the common slips into strict JSON without touching what is inside a string.
+export function repairJson(text) {
+  const s = String(text || '');
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'") {
+      // A whole string, copied as it is; a single-quoted one becomes double-quoted.
+      let j = i + 1;
+      let body = '';
+      while (j < s.length && s[j] !== ch) {
+        if (s[j] === '\\' && j + 1 < s.length) { body += s[j] + s[j + 1]; j += 2; continue; }
+        body += ch === "'" && s[j] === '"' ? '\\"' : s[j];
+        j++;
+      }
+      out += `"${ch === "'" ? body.replace(/\\'/g, "'") : body}"`;
+      i = j;
+    } else if (ch === '/' && s[i + 1] === '/') {
+      while (i < s.length && s[i] !== '\n') i++;
+    } else if (ch === ',') {
+      // A comma with nothing after it but the closing bracket.
+      const rest = s.slice(i + 1).match(/^(?:\s|\/\/[^\n]*\n?)*([\]}])/);
+      if (!rest) out += ch;
+    } else if (/[A-Za-z_$]/.test(ch) && /[{,]\s*$/.test(out)) {
+      // A bare word where a key belongs.
+      const m = s.slice(i).match(/^([A-Za-z_$][\w$]*)(\s*):/);
+      if (m) { out += `"${m[1]}"${m[2]}`; i += m[1].length + m[2].length - 1; } else out += ch;
+    } else out += ch;
+  }
+  return out;
 }
 
 // The first whole object or array from `start`: the device model sometimes adds a second one after it.
