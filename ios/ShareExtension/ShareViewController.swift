@@ -273,7 +273,7 @@ final class ShareState {
             } else {
                 destination = Self.review
                 destinationLabel = "Review"
-                picks = Library.picks(likely: result.likely, destinations: destinations, counts: shelfPreview.counts)
+                picks = Library.picks(likely: result.likely, destinations: destinations, counts: shelfPreview.counts, recent: shelfPreview.recent)
                 picksSorted = picks.contains { result.likely.contains($0.value) }
             }
             ready = true
@@ -659,7 +659,7 @@ struct ShareCard: View {
                 Group {
                     if waiting {
                         Text("Not sure about this one. ").foregroundStyle(t.inkMuted)
-                        + Text(state.picksSorted ? "Tap where it goes." : "Your most used:").foregroundStyle(t.ink).fontWeight(.semibold)
+                        + Text(state.picksSorted ? "Tap where it goes." : state.shelfPreview.recent.isEmpty ? "Your most used:" : "Used lately:").foregroundStyle(t.ink).fontWeight(.semibold)
                     } else {
                         Text("It's in ").foregroundStyle(t.inkMuted)
                         + Text(state.destinationLabel).foregroundStyle(tint(state.destination)).fontWeight(.semibold)

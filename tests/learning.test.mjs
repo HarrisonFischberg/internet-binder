@@ -344,3 +344,13 @@ test('a caption’s telling words are learned, not only its first line; contract
   assert.ok(terms.includes('braised') && terms.includes('polenta'));
   for (const w of ["you'll", "i'll", 'send']) assert.ok(!terms.includes(w), w);
 });
+
+test('a word you use in workouts and everywhere else does not make a post a workout', () => {
+  // "build" and "move" turn up in three workouts, and just as often in posts you kept as plain posts.
+  let prefs = emptyPrefs();
+  for (const t of ['Build strength: move better every day #mobility', 'Move well, build power #mobility', 'Build your squat, move pain free #mobility']) prefs = learnKindFromCorrection(igPost(t), 'link', 'workout', prefs);
+  for (const t of ['Build a portfolio that can move with the market', 'Move fast and build things', 'How I build apps that move money']) prefs = learnKindFromCorrection(igPost(t), 'workout', 'link', learnKindFromCorrection(igPost(t), 'workout', 'link', prefs));
+  assert.equal(learnedKindOf(igPost('Stocks that will move this week: build your watchlist'), prefs), null);
+  // The word that is only ever a workout still decides.
+  assert.equal(learnedKindOf(igPost('Daily mobility flow for stiff hips #mobility'), prefs)?.kind, 'workout');
+});
