@@ -3,9 +3,9 @@
 // never files the save; its answer is kept as the save's filing and reused by the tidy after the save.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { suggestHomes, sheetAnswer, fileSave, filingInputMark, SHEET_MODEL } from '../keepsake/src/shared/filing.js';
+import { suggestHomes, sheetAnswer, fileSave, filingInputMark, sheetSettings, SHEET_MODEL, SHEET_READ } from '../keepsake/src/shared/filing.js';
 import { createStore, memoryBackend, memoryRecordBackend } from '../keepsake/src/shared/storage.js';
-import { setLocalModel } from '../keepsake/src/ai/provider.js';
+import { setLocalModel, fileWithAI, providerConfig } from '../keepsake/src/ai/provider.js';
 
 const refFor = (userText, name) => JSON.parse(userText.slice(userText.indexOf('Collections: ') + 13)).find((c) => c.name === name)?.ref;
 const answerFor = (userText, name) => JSON.stringify({ type: 'link', topic: 'AI agents', collection: refFor(userText, name), alsoFits: [refFor(userText, 'Funny')], evidence: ['Claude Code prompts'], needsReview: false });
@@ -23,6 +23,14 @@ async function library({ key = 'sk', model = 'claude-sonnet-5-5', preferKey = tr
   return { store, ai, fun, item };
 }
 
+// The request's text as the device would read it: the save, then the collection list (Claude gets the
+// list first, as its own block, so the prompt cache keeps it).
+const asText = (body) => {
+  const blocks = body.messages[0].content;
+  if (!Array.isArray(blocks)) return blocks;
+  return [...blocks.filter((b) => !b.cache_control), ...blocks.filter((b) => b.cache_control)].map((b) => b.text).join('\n\n');
+};
+
 // Claude on your key, as fetch sees it. reply(body) → the answer's collection name, or a Response-like.
 function claude(reply) {
   const calls = [];
@@ -32,7 +40,7 @@ function claude(reply) {
     calls.push(body);
     const out = await reply(body);
     if (typeof out !== 'string') return out;
-    return { ok: true, status: 200, text: async () => JSON.stringify({ content: [{ type: 'text', text: answerFor(body.messages[0].content.map?.((c) => c.text).join('') ?? body.messages[0].content, out) }] }) };
+    return { ok: true, status: 200, text: async () => JSON.stringify({ content: [{ type: 'text', text: answerFor(asText(body), out) }] }) };
   };
   return { calls, restore: () => { globalThis.fetch = real; } };
 }
@@ -257,4 +265,78 @@ test('sheetAnswer: fresh, this version, the save unchanged, and Apple’s never 
   assert.equal(sheetAnswer({ ...as({ ...f, by: 'anthropic' }), title: 'Renamed by you', userFields: ['title'] }, 'sk', at.getTime()), null);
   assert.equal(sheetAnswer({ ...as({ ...f, by: 'anthropic' }), title: 'Retitled by the tidy' }, 'sk', at.getTime()).collectionId, 'c', 'the tidy’s own title still reuses it');
   assert.equal(sheetAnswer(as({ ...f, by: 'anthropic', unsure: 'two fit' }), 'sk', at.getTime()).needsReview, true);
+});
+
+// --- Speed --------------------------------------------------------------------------------------------
+
+const saveInput = { title: 'Claude Code prompts for AI agents', caption: 'Claude Code prompts for AI agents', kind: 'link' };
+const cols = [{ id: 'ai', name: 'AI', examples: ['Prompting tips'] }, { id: 'fun', name: 'Funny' }];
+
+test('Claude reads the collection list first, in its own block, so the prompt cache keeps it', async () => {
+  const c = claude(() => 'AI');
+  try {
+    const a = await fileWithAI(saveInput, cols, { ai: { on: true, provider: 'anthropic' } }, 'sk');
+    assert.equal(a.collectionId, 'ai');
+    const [first, second, ...rest] = c.calls[0].messages[0].content;
+    assert.equal(rest.length, 0);
+    assert.ok(first.text.startsWith('Collections: ['), 'the list leads');
+    assert.deepEqual(first.cache_control, { type: 'ephemeral' }, 'a cache breakpoint after the instructions and the list');
+    assert.ok(second.text.startsWith('The save:'), 'the save follows');
+    assert.equal(second.cache_control, undefined);
+    assert.equal(typeof c.calls[0].system, 'string', 'one breakpoint is enough: it covers the instructions too');
+    const { understandWithAI } = await import('../keepsake/src/ai/provider.js');
+    await understandWithAI({ title: 'x', caption: 'y' }, { ai: { on: true } }, 'sk').catch(() => {});
+    const other = c.calls[1];
+    assert.ok(other, 'the other read was sent');
+    assert.deepEqual(other.system[0].cache_control, { type: 'ephemeral' }, 'without a list, the instructions keep their breakpoint');
+  } finally { c.restore(); }
+});
+
+test('the device and other providers read the same text as before: the save, then the list', async () => {
+  const asked = apple('AI');
+  try {
+    await fileWithAI(saveInput, cols, { ai: { on: true } }, '');
+    assert.equal(asked[0], 'The save:\nTitle: Claude Code prompts for AI agents\nRead so far as: link\nCaption: Claude Code prompts for AI agents\n\nCollections: [{"ref":"c1","name":"AI","examples":["Prompting tips"]},{"ref":"c2","name":"Funny"}]');
+  } finally { setLocalModel(null); }
+  const real = globalThis.fetch;
+  const bodies = [];
+  globalThis.fetch = async (url, opts) => { const b = JSON.parse(opts.body); bodies.push(b); return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: answerFor(b.messages[1].content[0].text, 'AI') } }] }) }; };
+  try {
+    await fileWithAI(saveInput, cols, { ai: { on: true, provider: 'openai' } }, 'sk');
+    assert.equal(bodies[0].messages[1].content[0].text, asked[0]);
+  } finally { globalThis.fetch = real; }
+});
+
+test('thinking off: Claude answers straight away, with room for the answer alone', async () => {
+  assert.equal(providerConfig({ ai: { thinking: 'off' } }).thinking, 'off');
+  assert.equal(providerConfig({ ai: { provider: 'anthropic', model: 'claude-haiku-4-5', thinking: 'off' } }).thinking, '', 'only models that take an effort');
+  assert.equal(providerConfig({ ai: { provider: 'openai', thinking: 'off' } }).thinking, '');
+  for (const model of ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-1']) {
+    assert.equal(providerConfig({ ai: { model, thinking: 'off' } }).thinking, '', `${model} would refuse thinking disabled`);
+  }
+  const c = claude(() => 'AI');
+  try {
+    await fileWithAI(saveInput, cols, { ai: { on: true, effort: 'low', thinking: 'off' } }, 'sk');
+    assert.deepEqual(c.calls[0].thinking, { type: 'disabled' });
+    assert.deepEqual(c.calls[0].output_config, { effort: 'low' });
+    assert.ok(c.calls[0].max_tokens < 1000);
+    await fileWithAI(saveInput, cols, { ai: { on: true } }, 'sk');
+    assert.equal(c.calls[1].thinking, undefined, 'everything else thinks as before');
+    assert.ok(c.calls[1].max_tokens > 8000);
+  } finally { c.restore(); }
+});
+
+test('the share sheet read takes its effort and thinking from SHEET_READ', async () => {
+  assert.deepEqual(SHEET_READ, {}, 'unchanged until the scorecard on your saves says otherwise');
+  const s = { ai: { on: true, provider: 'anthropic', model: 'claude-opus-5-5', effort: 'high' } };
+  assert.deepEqual(sheetSettings(s).ai, { on: true, provider: 'anthropic', model: SHEET_MODEL, effort: 'medium', thinking: '' });
+  assert.deepEqual(sheetSettings(s, { effort: 'low', thinking: 'off' }).ai, { on: true, provider: 'anthropic', model: SHEET_MODEL, effort: 'low', thinking: 'off' });
+  assert.equal(sheetSettings({ ai: { provider: 'openai', model: 'x' } }, { thinking: 'off' }).ai.model, 'x', 'other providers keep their settings');
+  const { store, item } = await library();
+  const c = claude(() => 'AI');
+  try {
+    await suggestHomes(store, item.id, { examples: {}, read: { effort: 'low', thinking: 'off' } });
+    assert.deepEqual(c.calls[0].thinking, { type: 'disabled' });
+    assert.deepEqual(c.calls[0].output_config, { effort: 'low' });
+  } finally { c.restore(); }
 });

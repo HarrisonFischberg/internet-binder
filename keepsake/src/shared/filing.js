@@ -173,6 +173,11 @@ export const SHEET_MODEL = 'claude-haiku-5-5';
 export const SHEET_DEADLINE_MS = 8000;
 export const SHEET_FALLBACK_MS = 4000;
 const SHEET_FRESH_MS = 24 * 3600e3;
+// How hard Claude works on the share sheet's read: { effort, thinking: 'on' | 'off' }. Empty keeps your
+// Settings effort (high read as medium) with thinking on. Thinking can be most of the wait on this read, so
+// tools/qa/sheet-read.mjs times each setting on your own saves; this changes only when that shows the
+// faster one picks your collections as well.
+export const SHEET_READ = Object.freeze({});
 
 // A short fingerprint of what a filing reads of a save: an answer kept from the share sheet stands in
 // only while the save still says the same, so a note or title you typed after it asks again. A title the
@@ -205,11 +210,12 @@ export function sheetAnswer(item, key, now = Date.now()) {
 }
 
 // Settings for the share sheet's read with your key: Claude Haiku whatever Claude model Settings picked,
-// thinking no harder than the default (other providers keep their model).
-function sheetSettings(settings) {
+// thinking no harder than the default, or as read says (other providers keep their model).
+export function sheetSettings(settings, read = SHEET_READ) {
   const ai = settings?.ai || {};
   if (ai.provider && ai.provider !== 'anthropic') return settings;
-  return { ...settings, ai: { ...ai, model: SHEET_MODEL, ...(ai.effort === 'high' ? { effort: 'medium' } : {}) } };
+  const effort = read.effort || (ai.effort === 'high' ? 'medium' : ai.effort);
+  return { ...settings, ai: { ...ai, model: SHEET_MODEL, ...(effort ? { effort } : {}), thinking: read.thinking === 'off' ? 'off' : '' } };
 }
 
 class TooLate extends Error {}
@@ -238,7 +244,7 @@ function hostExamples(collections, examples) {
 // tidy. Products are left out: their tidy is the shopper's (fill.js), which this answer can't stand in for.
 // examples: read by the host (the share sheet can't hold the whole library); otherwise the library's own.
 // deviceAllowed: false while the phone is resting (Low Power Mode, hot), as for the device's other work.
-export async function suggestHomes(store, id, { examples = null, items = null, deadlineMs = SHEET_DEADLINE_MS, fallbackMs = SHEET_FALLBACK_MS, deviceAllowed = true, now = () => Date.now() } = {}) {
+export async function suggestHomes(store, id, { examples = null, items = null, deadlineMs = SHEET_DEADLINE_MS, fallbackMs = SHEET_FALLBACK_MS, deviceAllowed = true, read = SHEET_READ, now = () => Date.now() } = {}) {
   const started = now();
   const item = await store.getItem(id);
   if (!item || item.deletedAt || hasOwnView(kindOf(item)) || kindOf(item) === 'product' || filedByYou(item)) return null;
@@ -263,7 +269,7 @@ export async function suggestHomes(store, id, { examples = null, items = null, d
   };
   let answer = null;
   if (key) {
-    const asking = fileWithAI(input, withExamples, sheetSettings(settings), key);
+    const asking = fileWithAI(input, withExamples, sheetSettings(settings, read), key);
     try {
       answer = await within(asking, deadlineMs);
     } catch (e) {

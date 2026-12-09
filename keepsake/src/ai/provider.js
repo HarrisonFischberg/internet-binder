@@ -46,6 +46,8 @@ export const EFFORTS = [
   { id: 'high', label: 'High', note: 'Thinks longer; slower and costs more.' },
 ];
 export const DEFAULT_EFFORT = 'medium';
+// Models that answer with thinking: { type: 'disabled' } at the efforts above.
+const THINKING_OFF = new Set(['claude-haiku-5-5']);
 
 export function providerConfig(settings) {
   const ai = settings?.ai || {};
@@ -59,14 +61,29 @@ export function providerConfig(settings) {
     baseUrl: (ai.baseUrl || base.baseUrl || '').replace(/\/+$/, ''),
     model,
     effort,
+    // thinking 'off': answer straight away, with no thinking first. No setting offers it; the Share
+    // sheet's read may ask for it (filing.js SHEET_READ), where waiting matters more than a harder think.
+    // Only Claude Haiku takes it in this form (at the efforts offered here); others would refuse the request.
+    thinking: effort && ai.thinking === 'off' && THINKING_OFF.has(model) ? 'off' : '',
   };
 }
 
 // The Anthropic request fields for the chosen model and effort. Claude models think before they
 // answer, and that thinking counts against max_tokens, so leave room for it on top of the answer.
+// With thinking off there is none to leave room for.
 function anthropicParams(cfg, maxTokens) {
-  return { model: cfg.model, max_tokens: maxTokens + 8000, ...(cfg.effort ? { output_config: { effort: cfg.effort } } : {}) };
+  const off = cfg.thinking === 'off';
+  return {
+    model: cfg.model,
+    max_tokens: maxTokens + (off ? 200 : 8000),
+    ...(cfg.effort ? { output_config: { effort: cfg.effort } } : {}),
+    ...(off ? { thinking: { type: 'disabled' } } : {}),
+  };
 }
+
+// A request's text in one piece, for a reader that takes one (the device, an OpenAI-style endpoint):
+// the save first, then the part that stays the same from save to save.
+const joined = (req) => (req.context ? `${req.userText || ''}\n\n${req.context}` : String(req.userText || ''));
 
 // --- The model on this device (Apple Intelligence) ---------------------------------------------------
 // The host registers { ready() → boolean, respond({ system, userText, maxTokens }) → Promise<string> }.
@@ -115,7 +132,7 @@ const LOCAL_TOKENS = 1500;
 // run(ask) does the whole task with the given way to ask.
 async function withReader(cfg, apiKey, run) {
   if (!apiKey && localModelReady()) {
-    return markOnDevice(await run((req) => localModel.respond({ system: req.system + (req.deviceNote || ''), userText: String(req.userText || '').slice(0, LOCAL_TEXT), maxTokens: Math.min(req.maxTokens || 600, LOCAL_TOKENS) })));
+    return markOnDevice(await run((req) => localModel.respond({ system: req.system + (req.deviceNote || ''), userText: joined(req).slice(0, LOCAL_TEXT), maxTokens: Math.min(req.maxTokens || 600, LOCAL_TOKENS) })));
   }
   return run((req) => callProvider(cfg, apiKey, req));
 }
@@ -144,7 +161,10 @@ export function describePayload(post) {
   };
 }
 
-async function callProvider(cfg, apiKey, { system, userText, imageDataUrl, maxTokens = 600, cache = false }) {
+// context: text that stays the same from one request to the next (the collection list). Claude reads it
+// first and keeps it in the prompt cache with the instructions, so the next save within five minutes
+// pays a tenth for it and starts answering sooner. It stays in the user's turn, being data, not instructions.
+async function callProvider(cfg, apiKey, { system, userText, context = '', imageDataUrl, maxTokens = 600, cache = false }) {
   if (!apiKey) throw new Error('Add your API key in Settings → Optional AI first.');
   if (!cfg.baseUrl) throw new Error('Set the provider base URL first.');
   const controller = new AbortController();
@@ -152,13 +172,14 @@ async function callProvider(cfg, apiKey, { system, userText, imageDataUrl, maxTo
   try {
     if (cfg.provider === 'anthropic') {
       const content = [];
+      if (context) content.push({ type: 'text', text: context, cache_control: { type: 'ephemeral' } });
       if (imageDataUrl) {
         const m = imageDataUrl.match(/^data:(image\/[a-z]+);base64,(.+)$/i);
         if (m) content.push({ type: 'image', source: { type: 'base64', media_type: m[1], data: m[2] } });
       }
       content.push({ type: 'text', text: userText });
       // Prompt caching: the next request with the same system prompt within 5 minutes reads it at a tenth of the input price or less.
-      const sys = cache ? [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }] : system;
+      const sys = cache && !context ? [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }] : system;
       const res = await fetch(`${cfg.baseUrl}/v1/messages`, {
         method: 'POST', signal: controller.signal,
         headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
@@ -168,7 +189,7 @@ async function callProvider(cfg, apiKey, { system, userText, imageDataUrl, maxTo
       return (data.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
     }
     // OpenAI-compatible chat completions
-    const content = [{ type: 'text', text: userText }];
+    const content = [{ type: 'text', text: joined({ userText, context }) }];
     if (imageDataUrl) content.push({ type: 'image_url', image_url: { url: imageDataUrl, detail: 'low' } });
     const res = await fetch(`${cfg.baseUrl}/chat/completions`, {
       method: 'POST', signal: controller.signal,
@@ -701,11 +722,13 @@ export async function fileWithAI(input, collections, settings, apiKey) {
   ].filter(Boolean).join('\n').slice(0, 2700);
   // The device reads LOCAL_TEXT characters: the save's text gives way so the list arrives whole.
   const room = LOCAL_TEXT - cols.length - 16;
-  const userText = `${room < text.length ? text.slice(0, Math.max(800, room)) : text}\n\nCollections: ${cols}`;
+  const saveText = room < text.length ? text.slice(0, Math.max(800, room)) : text;
+  const context = `Collections: ${cols}`;
+  const userText = joined({ userText: saveText, context });
   // Some collections were never shown (over 60, or a list longer than the device reads): the model may
   // have picked the best of the ones it saw, so its pick waits for you rather than filing.
   const unseen = (onDevice) => collections.length > refs.length || (onDevice && userText.length > LOCAL_TEXT);
-  const answer = await withReader(cfg, apiKey, async (ask) => filingAnswer(parseJsonBlock(await ask({ system: FILING_SYSTEM, deviceNote: FILING_DEVICE_NOTE, userText, maxTokens: 500, cache: true })), refs, cfg));
+  const answer = await withReader(cfg, apiKey, async (ask) => filingAnswer(parseJsonBlock(await ask({ system: FILING_SYSTEM, deviceNote: FILING_DEVICE_NOTE, userText: saveText, context, maxTokens: 500, cache: true })), refs, cfg));
   return unseen(!!answer.onDevice) && answer.collectionId ? { ...answer, needsReview: true, uncertainty: 'not all of your collections fit in what the model could read' } : answer;
 }
 

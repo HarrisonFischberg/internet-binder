@@ -295,7 +295,7 @@ test('instagram: a post’s location tag keeps its street, city and pin', () => 
 });
 
 test('AI models: Claude Haiku 5.5 at medium effort is the default, and effort only goes to listed Claude models', async () => {
-  assert.deepEqual(providerConfig({ ai: {} }), { provider: 'anthropic', baseUrl: 'https://api.anthropic.com', model: 'claude-haiku-5-5', effort: 'medium' });
+  assert.deepEqual(providerConfig({ ai: {} }), { provider: 'anthropic', baseUrl: 'https://api.anthropic.com', model: 'claude-haiku-5-5', effort: 'medium', thinking: '' });
   assert.equal(providerConfig({ ai: { provider: 'anthropic', model: 'claude-opus-5-5', effort: 'high' } }).effort, 'high');
   assert.equal(providerConfig({ ai: { provider: 'anthropic', model: 'claude-opus-5-5', effort: 'bogus' } }).effort, 'medium');
   assert.equal(providerConfig({ ai: { provider: 'anthropic', model: 'claude-haiku-4-5' } }).effort, '', 'a typed-in older model gets no effort');
