@@ -336,6 +336,66 @@ public final class Library: @unchecked Sendable {
         return out.count < 2 ? [] : out
     }
 
+    /// What AI said about a save's home in the share sheet (filing.js suggestHomes).
+    public struct HomeSuggestion: Sendable {
+        /// Your collections, likeliest first: its pick, then the others it said also fit.
+        public let ids: [String]
+        /// "claude" or "apple".
+        public let by: String
+        /// Its pick passed the checks that would let a save file itself (it still doesn't, here).
+        public let sure: Bool
+        /// How long it took, in milliseconds.
+        public let ms: Int
+    }
+
+    /// Asks AI which of your collections fits a save waiting in Review, while the share sheet's tiles are
+    /// on screen: Claude Haiku on your key first, Apple's model on this device when Claude can't answer
+    /// quickly. It never files the save; its answer is kept on the save for Review and the later tidy.
+    /// nil when nothing could answer in time, AI is off, or the save already has a home.
+    public func suggestHomes(for id: String) async -> HomeSuggestion? {
+        guard (try? await prepare()) != nil else { return nil }
+        let examples = (try? filedExamples(excluding: id)) ?? [:]
+        guard let r = try? await core.call("suggestHomes", [id, examples]) as? [String: Any],
+              let ids = r["ids"] as? [String], !ids.isEmpty else { return nil }
+        return HomeSuggestion(ids: ids, by: r["by"] as? String ?? "", sure: r["sure"] as? Bool ?? false,
+                              ms: (r["ms"] as? NSNumber)?.intValue ?? 0)
+    }
+
+    /// Titles that show what goes in each collection (filing.js collectionExamples, for the AI), read from
+    /// SQLite's columns so the share sheet never loads the whole library: saves you filed yourself (mine),
+    /// and saves imported from an Instagram collection (ig, its name), which count in JS where that's the
+    /// collection's own name. A few per collection, yours first; JS keeps three.
+    func filedExamples(excluding id: String) throws -> [String: [[String: Any]]] {
+        try database.pool.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                WITH candidates AS (
+                  SELECT collectionId, json_extract(body, '$.title') AS title,
+                         (json_extract(body, '$.categorizationSource') = 'manual'
+                          OR json_extract(body, '$.filingConfirmed') = 1
+                          OR EXISTS (SELECT 1 FROM json_each(body, '$.userFields') WHERE value = 'collectionId')) AS mine,
+                         COALESCE(json_extract(body, '$.instagram.collectionName'), '') AS ig,
+                         createdAt
+                  FROM item
+                  WHERE deletedAt IS NULL AND key IS NOT ? AND COALESCE(collectionId, '') != ''
+                    AND COALESCE(json_extract(body, '$.title'), '') != ''
+                ), ranked AS (
+                  SELECT collectionId, title, mine, ig,
+                         ROW_NUMBER() OVER (PARTITION BY collectionId ORDER BY mine DESC, createdAt DESC) AS n
+                  FROM candidates WHERE mine OR ig != ''
+                )
+                SELECT collectionId, title, mine, ig FROM ranked WHERE n <= 6
+                """, arguments: [id])
+            var out: [String: [[String: Any]]] = [:]
+            for row in rows {
+                guard let c: String = row["collectionId"], let t: String = row["title"] else { continue }
+                let mine: Bool = row["mine"] ?? false
+                let ig: String = row["ig"] ?? ""
+                out[c, default: []].append(["t": t, "mine": mine, "ig": ig])
+            }
+            return out
+        }
+    }
+
     /// Saves a page the way Chrome's toolbar does (src/shared/capture.js): `product` is what the page
     /// reader found (Safari), or just a URL, title and text from another app.
     public func capture(product: [String: Any], source: String = "share-sheet") async throws -> CaptureResult {
