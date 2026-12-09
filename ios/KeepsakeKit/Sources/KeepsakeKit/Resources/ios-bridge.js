@@ -161,6 +161,10 @@
   // A save from the Share Sheet: Chrome's capture rules (src/shared/capture.js), same as the toolbar.
   // The after-save fill-in (AI, Lookups) isn't wired on iOS yet, so its hooks do nothing.
   globalThis.capture = (product, options) => KeepsakeCore.capture.saveCapture(store, product, options || {});
+  // The share sheet's read while its tiles are on screen (shared/filing.js suggestHomes). examples: a few
+  // titles you filed in each collection, read by Swift so the sheet never parses the whole library.
+  // Apple's model waits while the phone rests (Low Power Mode, hot), as for its other work.
+  globalThis.suggestHomes = (id, examples) => KeepsakeCore.filing.suggestHomes(store, id, { examples: examples || {}, deviceAllowed: !resting() });
 
   // Fills in key facts for saves stored without one (older rows). Run once when the library opens.
   globalThis.backfillFacts = () => {

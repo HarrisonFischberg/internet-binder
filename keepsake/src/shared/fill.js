@@ -155,7 +155,7 @@ export async function tidySave(store, id, deps = {}) {
   if (kindOf(read) !== 'product') {
     try {
       // The device's model only files what's waiting in Review; your provider may also move a first guess.
-      await fileSave(store, id, { runId: `save-${id}`, deviceOnly, scope: deviceOnly ? 'review' : 'all' });
+      await fileSave(store, id, { runId: `save-${id}`, deviceOnly, scope: deviceOnly ? 'review' : 'all', reuseSheet: true });
       await store.updateItem(id, { captureState: 'complete', captureError: '' }, { by: 'machine' });
     } catch (e) {
       await store.updateItem(id, { captureState: 'complete', captureError: sanitizeText(`AI filing skipped: ${(e && e.message) || e}`, 200) }, { by: 'machine' }).catch(() => {});
