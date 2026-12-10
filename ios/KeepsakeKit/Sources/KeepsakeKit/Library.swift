@@ -111,6 +111,8 @@ public final class Library: @unchecked Sendable {
             try await core.call("backfillFacts")
             // Once: the saves you'd already filed teach the sorter (store.learnFromLibrary).
             _ = try? await core.call("store.learnFromLibrary")
+            // Once: posts wrongly made products, which you took off the Wish List, are posts again.
+            _ = try? await core.call("undoWishStamps")
         }
     }
 
