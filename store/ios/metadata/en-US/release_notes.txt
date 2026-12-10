@@ -1,5 +1,9 @@
-New in Play, for going through your Wish List:
+Saving from other apps is quicker to file:
 
-- Open the store. Every product card has a button that opens its page in your browser, so you can shop as you go. If a save has no store link, the button searches the web for it. The card is still there when you come back.
-- Take off the Wish List. For a save you like but don't plan to buy. It stays in its collection and leaves the Wish List. Tap Move, or the three dots on the card. Undo puts it back.
-- Move now shows first which collection a save is in, and the card says it too.
+- When Binder isn't sure where a save goes, the three choices now include the collection you used last. You often save a few things in a row to the same place, so it is one tap away.
+- Everyday words in a caption no longer send a post to Workouts or Recipes by mistake.
+
+A tidier Wish List:
+
+- Only real things to buy land on the Wish List. Posts about trips, food or ideas stay as posts.
+- Posts you took off the Wish List go back to being plain posts, in the collection they were in.
