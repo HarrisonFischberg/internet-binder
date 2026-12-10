@@ -709,6 +709,7 @@ struct FactTests {
         try await lib.database.pool.write { try $0.execute(sql: "UPDATE item SET fact = NULL") }
         let reopened = try Library(path: dir.appendingPathComponent("library.sqlite").path, secrets: MemorySecrets())
         try await reopened.prepare()
+        await reopened.tidied()
         #expect(try reopened.saves().first { $0.id == recipe.id }?.fact == "3 ingredients")
     }
 
@@ -723,6 +724,7 @@ struct FactTests {
         try await lib.database.pool.write { try $0.execute(sql: "UPDATE item SET fact = NULL") }
         let share = try Library(path: path, secrets: MemorySecrets(), tidy: false)
         try await share.prepare()
+        await share.tidied()
         #expect(try share.saves().allSatisfy { $0.fact == nil }, "no backfill in the share sheet")
         let r = try await share.capture(product: Library.sharedProduct(url: "https://www.instagram.com/p/C0ffee123/", title: nil, text: nil))
         #expect(r.save != nil)
