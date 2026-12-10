@@ -40,6 +40,8 @@ struct WishListScreen: View {
     @State private var list: WishList?
     /// The list couldn't be read: said on the page with a way to try again, never a blank screen.
     @State private var failed = false
+    @State private var loading = false
+    @State private var loadAgain = false
     /// Rows showing every store, not only the lowest.
     @State private var open: Set<String> = []
     @State private var confirming = false
@@ -223,14 +225,24 @@ struct WishListScreen: View {
 
     private func load() async {
         guard let lib = model.library else { return }
-        do {
-            let next = try await lib.wishList()
-            failed = false
-            if next != list { list = next }
-        } catch {
-            // What is already on screen stays; only a list that never arrived says so.
-            failed = list == nil
-        }
+        // One read at a time. While the one-time repair writes saves, every write says "saves changed";
+        // reads queued behind each other made the list wait out all of them. A change that arrives during
+        // a read is covered by one more read after it.
+        if loading { loadAgain = true; return }
+        loading = true
+        defer { loading = false }
+        repeat {
+            loadAgain = false
+            do {
+                let next = try await lib.wishList()
+                failed = false
+                if next != list { list = next }
+            } catch {
+                // What is already on screen stays; only a list that never arrived says so.
+                failed = list == nil
+                return
+            }
+        } while loadAgain
     }
 }
 
