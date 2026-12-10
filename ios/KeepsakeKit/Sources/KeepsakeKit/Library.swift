@@ -94,6 +94,8 @@ public final class Library: @unchecked Sendable {
     public let core: KeepsakeCore
     public var database: RecordDatabase { core.database }
     private let ready: Task<Void, Error>
+    /// The housekeeping that follows `ready` when `tidy` is on. Nothing waits for it but `tidied()`.
+    private let tidying: Task<Void, Never>
 
     /// `tidy` empties old Trash, fills in missing card facts and (once) teaches the sorter from what's
     /// filed when the library opens. All read across the whole library, so the Share Extension and the
@@ -103,12 +105,16 @@ public final class Library: @unchecked Sendable {
         let db = try RecordDatabase(path: path ?? RecordDatabase.defaultPath(), secrets: secrets)
         let core = try KeepsakeCore(database: db, transport: transport)
         self.core = core
-        ready = Task {
-            try await core.call("store.init")
-            guard tidy else { return }
+        let ready = Task { _ = try await core.call("store.init") }
+        self.ready = ready
+        // Housekeeping runs after the store is ready and never holds a screen up: on a big library the
+        // one-time Wish List repair took long enough that the Wish List sat blank while it ran. A step
+        // that fails is tried again at the next launch and stops nothing else.
+        tidying = Task {
+            guard tidy, (try? await ready.value) != nil else { return }
             // Saves in the Trash for more than 30 days go for good (Chrome does this when the dashboard opens).
             _ = try? await core.call("store.purgeTrash")
-            try await core.call("backfillFacts")
+            _ = try? await core.call("backfillFacts")
             // Once: the saves you'd already filed teach the sorter (store.learnFromLibrary).
             _ = try? await core.call("store.learnFromLibrary")
             // Once: posts wrongly made products, which you took off the Wish List, are posts again.
@@ -118,6 +124,10 @@ public final class Library: @unchecked Sendable {
 
     /// Waits for the store's first-run setup (default collections, migrations).
     public func prepare() async throws { try await ready.value }
+
+    /// Waits for the housekeeping that follows opening (old Trash, card facts, one-time repairs). Screens
+    /// never wait for this; tests that look at its results do.
+    public func tidied() async { await tidying.value }
 
     /// Gives back the memory finished work left behind (KeepsakeCore.trim).
     public func trim() { core.trim() }
