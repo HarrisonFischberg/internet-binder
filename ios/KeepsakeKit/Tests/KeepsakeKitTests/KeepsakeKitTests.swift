@@ -1086,6 +1086,7 @@ struct CollectionTests {
     // A recipe the rules read: auto-filed, details kept for Undo, the sorter told, nothing else changed by Undo.
     @Test func notThisKindOnAnAutoFiledLifestyleSaveUndoesExactly() async throws {
         let lib = try library()
+        await lib.tidied() // the once-only sorter lessons run in the background now; settle them before snapshotting
         let page: [String: Any] = ["url": "https://www.instagram.com/p/abc/", "title": "Best coffee shops in Seattle", "isInstagram": true,
                                    "description": "Recipe: cold brew. Ingredients: coffee, water", "schemaTypes": ["Recipe"],
                                    "recipe": ["ingredients": ["coffee", "water"], "steps": ["Steep", "Strain"]]]
