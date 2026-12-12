@@ -29,6 +29,7 @@ import { DEFAULT_TAXONOMY, STOPWORDS } from './taxonomy.js';
 import { TOPICS, TOPIC_ALIASES } from './topics.js';
 import { EXTRA_ALIASES, EXTRA_WORDS, TRIM, EXTRA_TOPICS, EXTRA_TOPIC_ALIASES, CURIOUS_TOPIC, CURIOUS_ALIASES, RELATED, SOCIAL_SOFT, TAX_ALIASES } from './topic-vocab.js';
 import { lightSuffix, emojiWords, spellEmoji, FOREIGN_COMMON, glossWords, makeSplitter } from './terms.js';
+import { CLUSTERS } from './clusters.js';
 
 // Social sites: everything from them shares one host, so where you file Instagram posts says nothing
 // about the next one ("you usually file items from instagram.com in Interesting" turned every post into Interesting).
@@ -133,6 +134,7 @@ export function setSorterLab(options = {}) {
   // depend on the switches, so a new variant starts with none of it.
   for (const cache of LAB_CACHES) cache.clear();
   lastText = null;
+  labReset();
 }
 // Lab (vocab*): switches that change a collection's topic words.
 const VOCAB_TOPIC_SWITCHES = ['vocabAliases', 'vocabWords', 'vocabTrim', 'vocabTopics', 'vocabCurious', 'vocabBorrow', 'vocabTokens', 'vocabJoin'];
@@ -170,7 +172,7 @@ const NAME_FIELDS = new Set(['title', 'productType', 'schemaCategory', 'breadcru
 const ROOT_CRUMBS = /^(home|homepage|home page|shop|shop all|store|all|all products|products|catalog|catalogue|collections|new|sale|en|us|en-us)$/i;
 const KW_WEIGHT = { strong: 3, regular: 1, user: 5, name: 3 };
 const MAX_LEARNED_WEIGHT = 6;
-const BUILT_IN_KINDS = new Set(['strong', 'regular', 'name', 'topic']);
+const BUILT_IN_KINDS = new Set(['strong', 'regular', 'name', 'topic', 'group']);
 
 // --- text helpers ------------------------------------------------------------
 
@@ -680,6 +682,7 @@ function buildCandidates(collections, prefs, settings) {
       regular: tax ? tax.keywords : [],
       user: c.keywords || [],
       nameTokens: [c.name, ...(c.aliases || [])].map(normalizeName).filter((t) => t && (!ownNames.has(t) || ownNames.get(t) === c.id)),
+      groupTopic: LAB.groups ? groupTopicFor(c, tax) : null,
     });
   }
   const autoCreate = settings?.autoCreateCollections !== false && prefs?.autoCreateCollections !== false;
@@ -752,9 +755,9 @@ function scanOf(fields, prefs) {
   return { learned, hasLearned, fields: list, totals: new Map(), taught: new Map() };
 }
 
-function collectMatches(candidate, candidateIndex, scan, recent = new Map(), social = false) {
+function collectMatches(candidate, candidateIndex, scan, recent = new Map()) {
   const matches = [];
-  const { learned } = scan;
+  const { learned, social, reach } = scan;
   const topicWeight = candidate.topicWeight || KW_WEIGHT.strong;
   // What a learned word is worth here: its weight, more while your latest move of a save with that word
   // is fresh and came here, less while it's fresh and was moved out of here (recentLessons).
@@ -800,6 +803,10 @@ function collectMatches(candidate, candidateIndex, scan, recent = new Map(), soc
       const m = matchKeyword(kw, text);
       if (m) add(field, kw, m, KW_WEIGHT.user, 'user');
     }
+    // Words of the small groups under the collection's topic (lab: LAB.groups).
+    if (candidate.groupTopic && reach && field !== 'tags') {
+      for (const [t, topics] of reach.groups(field, text)) if (topics.has(candidate.groupTopic)) add(field, `~${t}`, t, LAB.groupWeight ?? 0.5, 'group');
+    }
     // Collection name / alias tokens appearing in the text ("Lamps" vs "table lamp").
     // Only in fields that say what the product is: names like "Home", "Body" or
     // "Gear" are everyday words in descriptions ("home office", "full body").
@@ -815,9 +822,324 @@ function collectMatches(candidate, candidateIndex, scan, recent = new Map(), soc
         const w = learnedHere(g);
         if (w > 0) add(field, g, g, w, 'learned');
       }
+      if (reach && LAB.fuzzy) {
+        for (const r of reach.fuzzy(field, text)) {
+          const w = learnedHere(r.term) * r.factor;
+          if (w > 0) add(field, r.term, r.matched, w, 'learned');
+          if (w > 0 && LAB.reachTrace) LAB.reachTrace.push({ via: 'fuzzy', id: candidate.id, term: r.term, matched: r.matched, w });
+        }
+      }
+      if (reach && (LAB.bridge || LAB.kindBridge)) {
+        for (const r of reach.bridge(field, text)) {
+          const p = r.pull[candidate.id];
+          if (p > 0) add(field, `~${r.matched}`, r.matched, p * r.factor, 'learned');
+          if (p > 0 && LAB.reachTrace) LAB.reachTrace.push({ via: r.via, id: candidate.id, term: r.matched, matched: r.matched, w: p * r.factor });
+        }
+      }
     }
   }
   return matches;
+}
+
+// --- matching beyond exact words (lab: LAB.fuzzy, LAB.bridge, LAB.kindBridge) ----------------------
+// A new post often shares few exact words with what was learned: "baking" when "bake" was learned,
+// "#mealprep" when "meal prep" was, "sourdoughbread" when "sourdough" was. These reach a learned word by
+// looking up the forms a save's word may take (no index, nothing stored). A reach counts for less than
+// the word itself.
+
+// A deeper stem than stem(): -ing / -ed off, a final e off, a doubled final consonant single, so
+// bake / baked / baking / baker's "bak" meet ("baking" → "bak", "running" → "run"). Only when a vowel
+// is left, so "spring", "string" and "need" stay whole.
+export function familyStem(word) {
+  let w = word;
+  const strip = (suf) => {
+    if (!w.endsWith(suf)) return false;
+    const rest = w.slice(0, -suf.length);
+    if (rest.length < 3 || !/[aeiouy]/.test(rest)) return false;
+    w = rest;
+    return true;
+  };
+  if (!strip('ings')) if (!strip('ing')) strip('ed');
+  if (w.length > 3 && w.endsWith('e')) w = w.slice(0, -1);
+  if (w.length > 3 && /([^aeiouls])\1$/.test(w)) w = w.slice(0, -1);
+  return w;
+}
+
+// Only a word you've filed more than once, mostly in one place, is reached for: in a small library most
+// learned words were seen once, and a reach from "feeling" to a once-learned "feel" only spread that
+// chance lesson further (reach precision on the warm folds: 6 of 24 saves without this, 2 of 2 with it).
+function reliableIn(learned, memo) {
+  const minTotal = LAB.reachMin ?? 1;
+  const minShare = LAB.reachShare ?? 0.6;
+  return (t) => {
+    let ok = memo.get(t);
+    if (ok !== undefined) return ok;
+    ok = false;
+    const entry = learned[t];
+    if (entry && !t.includes(' ') && !t.startsWith('@') && learnable(t)) {
+      let total = 0;
+      let top = 0;
+      for (const v of Object.values(entry)) if (v > 0) { total += v; top = Math.max(top, v); }
+      ok = total >= minTotal && top / total >= minShare;
+    }
+    memo.set(t, ok);
+    return ok;
+  };
+}
+
+// The forms a word family may take among learned words (stems: no final s): bak → bake, baking, baked.
+function familyForms(f) {
+  const last = f[f.length - 1];
+  return [f, `${f}e`, `${f}ing`, `${f}ed`, `${f}ings`, `${f}${last}ing`, `${f}${last}ed`];
+}
+// Every word one edit from q that keeps its first letter (no index: a few hundred lookups for a long word).
+const LETTERS = 'abcdefghijklmnopqrstuvwxyz';
+function oneEditForms(q) {
+  const out = [];
+  for (let i = 1; i < q.length; i++) {
+    out.push(q.slice(0, i) + q.slice(i + 1));
+    if (i < q.length - 1) out.push(q.slice(0, i) + q[i + 1] + q[i] + q.slice(i + 2));
+    for (const c of LETTERS) if (c !== q[i]) out.push(q.slice(0, i) + c + q.slice(i + 1));
+  }
+  for (let i = 1; i <= q.length; i++) for (const c of LETTERS) out.push(q.slice(0, i) + c + q.slice(i));
+  return out;
+}
+
+const FUZZY = { family: 0.7, edit: 0.5, split: 0.5, join: 0.7, bridge: 0.5, kind: 0.5 };
+const factor = (k) => (LAB.factors && LAB.factors[k] !== undefined ? LAB.factors[k] : FUZZY[k]);
+
+// The learned words a field's text reaches without holding them: [{ term, matched, factor }].
+function fuzzyReach(text, learned, tags, memo) {
+  const reliable = reliableIn(learned, memo);
+  const opt = LAB.fuzzy === true ? { family: true, edit: true, split: true, join: true } : LAB.fuzzy || {};
+  const stems = tokenize(text).map(stem);
+  const own = new Set(stems);
+  const out = [];
+  const seen = new Set();
+  const push = (term, matched, f) => {
+    if (own.has(term) || seen.has(term)) return;
+    seen.add(term);
+    out.push({ term, matched, factor: f });
+  };
+  for (const q of own) {
+    if (learned[q] || !learnable(q) || q.length < 4) continue;
+    if (opt.family) {
+      const f = familyStem(q);
+      for (const t of familyForms(f)) if (t !== q && t.length >= 4 && reliable(t) && familyStem(t) === f) push(t, q, factor('family'));
+    }
+    if (opt.edit && q.length >= 8) for (const t of oneEditForms(q)) if (t.length >= 8 && reliable(t)) push(t, q, factor('edit'));
+    // "sourdoughbread", "legday": a run-together tag whose parts are learned words (or one learned word
+    // and an everyday one).
+    // Only a hashtag: in a caption's own words a split is a different word ("template", "watercolor").
+    if (opt.split && q.length >= 7 && tags.has(q)) {
+      for (let i = q.length - 3; i >= 3; i--) {
+        const a = q.slice(0, i);
+        const b = q.slice(i);
+        const ok = (p) => reliable(p) || reliable(stem(p)) || (p.length >= 3 && (everyday(p) || STOPWORDS.has(p)));
+        if (!ok(a) || !ok(b)) continue;
+        const parts = [a, reliable(b) ? b : stem(b)].filter((p) => reliable(p));
+        if (!parts.length) continue;
+        for (const p of parts) push(p, q, factor('split'));
+        break;
+      }
+    }
+  }
+  // "meal prep" in a caption when "#mealprep" was learned.
+  if (opt.join) {
+    for (let i = 0; i < stems.length - 1; i++) {
+      const j = stems[i] + stems[i + 1];
+      if (j.length >= 6 && reliable(j)) push(j, `${stems[i]} ${stems[i + 1]}`, factor('join'));
+    }
+  }
+  return out;
+}
+
+// Built-in word lists as clusters of related words (the default categories and the topics): which of
+// your collections each cluster's words went to, as you filed them. A save's word you never filed
+// ("rigatoni") that sits in a cluster whose other words you filed in Food pulls toward Food. No new
+// data ships: the lists are already in the bundle.
+// The small word groups (clusters.js): stem -> Set of 'Topic|group'.
+let groupWords = null;
+export function groupsOf() {
+  if (groupWords) return groupWords;
+  groupWords = new Map();
+  for (const [g, words] of Object.entries(CLUSTERS)) {
+    for (const w of words.split(/\s+/)) {
+      const s = stem(normalizeText(w));
+      if (s.length < 3 || !learnable(s)) continue;
+      if (!groupWords.has(s)) groupWords.set(s, new Set());
+      groupWords.get(s).add(g);
+    }
+  }
+  return groupWords;
+}
+// The topic a collection stands for, for its groups: its name or alias is a topic's (as topicWordsFor),
+// the same word family ("Gardening" / Garden), or the default category it stands for.
+const TAX_TOPIC = { garden: 'Garden', home: 'Home', clothing: 'Fashion', tech: 'Tech', kitchen: 'Food & cooking', fitness: 'Fitness', music: 'Music', crafts: 'Art & design', baby: 'Parenting', pets: 'Pets', books: 'Books', travel: 'Travel', camping: 'Outdoors', care: 'Beauty', auto: 'Cars' };
+function groupTopicFor(collection, tax) {
+  const names = [collection.name, ...(collection.aliases || [])].map(normalizeName).filter(Boolean);
+  const fam = (n) => n.split(' ').map(familyStem).join(' ');
+  for (const [topic] of TOPICS) {
+    const all = [topic, ...(TOPIC_ALIASES[topic] || [])].map(normalizeName);
+    if (names.some((n) => all.includes(n) || all.some((a) => fam(a) === fam(n)))) return topic;
+  }
+  return tax ? TAX_TOPIC[tax.key] || null : null;
+}
+
+let clusterWords = null;
+function clusterOf() {
+  if (clusterWords) return clusterWords;
+  clusterWords = new Map();
+  if (LAB.bridge === 'groups') {
+    for (const [s, gs] of groupsOf()) clusterWords.set(s, gs);
+    return clusterWords;
+  }
+  const add = (word, k) => {
+    const n = normalizeText(word);
+    if (!n || n.includes(' ') || n.length < 4) return;
+    const s = stem(n);
+    if (!learnable(s)) return;
+    if (!clusterWords.has(s)) clusterWords.set(s, new Set());
+    clusterWords.get(s).add(k);
+  };
+  for (const t of DEFAULT_TAXONOMY) for (const w of [...t.strong, ...t.keywords]) add(w, `tax:${t.key}`);
+  for (const [topic, phrases] of TOPICS) for (const w of phrases) add(w, `topic:${topic}`);
+  return clusterWords;
+}
+let affinityCache = new WeakMap();
+function labReset() {
+  clusterWords = null;
+  // Built with stem() and normalizeText(), which switches change (text: stem, urls, emoji).
+  groupWords = null;
+  splitter = null;
+  affinityCache = new WeakMap();
+}
+function clusterAffinity(learned) {
+  let aff = affinityCache.get(learned);
+  if (aff) return aff;
+  const words = clusterOf();
+  aff = new Map();
+  for (const [t, entry] of Object.entries(learned)) {
+    const ks = words.get(t);
+    if (!ks) continue;
+    for (const [id, w] of Object.entries(entry)) {
+      const lw = learnedWeight(entry, id);
+      if (!(lw > 0)) continue;
+      for (const k of ks) {
+        if (!aff.has(k)) aff.set(k, {});
+        aff.get(k)[id] = (aff.get(k)[id] || 0) + lw;
+      }
+    }
+  }
+  affinityCache.set(learned, aff);
+  return aff;
+}
+// What a word you never filed is worth to each collection through its clusters: { id: weight }.
+function bridgeReach(text, learned) {
+  const words = clusterOf();
+  const aff = clusterAffinity(learned);
+  const out = [];
+  for (const q of new Set(tokenize(text).map(stem))) {
+    if (learned[q] || !learnable(q)) continue;
+    const ks = words.get(q);
+    if (!ks) continue;
+    const pull = {};
+    for (const k of ks) {
+      const a = aff.get(k);
+      if (!a) continue;
+      const total = Object.values(a).reduce((s, v) => s + v, 0);
+      // A cluster speaks once a few of its words were filed, for the collection that holds most of them.
+      if (total < (LAB.bridgeMin || 2)) continue;
+      const top = Math.max(...Object.values(a));
+      for (const [id, v] of Object.entries(a)) if (v >= 0.5 * top) pull[id] = Math.max(pull[id] || 0, (v / total) * Math.min(1, total / 6));
+    }
+    out.push({ matched: q, pull });
+  }
+  return out;
+}
+
+// A word you never filed in a collection but saw in posts of a kind (Recipes, Workouts…), and the
+// collections that kind's words went to: "rigatoni" from your saved recipes, toward Food.
+const kindAffinityCache = new WeakMap();
+function kindAffinity(prefs) {
+  const lk = prefs.learnedKeywords || {};
+  const kinds = prefs.learnedKinds || {};
+  let aff = kindAffinityCache.get(kinds);
+  if (aff && aff.lk === lk) return aff.map;
+  const map = new Map();
+  for (const [t, ke] of Object.entries(kinds)) {
+    const ce = lk[t];
+    if (!ce || !learnable(t)) continue;
+    for (const k of Object.keys(ke)) {
+      if (k === 'link' || kindShare(ke, k) < 0.5) continue;
+      for (const id of Object.keys(ce)) {
+        const lw = learnedWeight(ce, id);
+        if (!(lw > 0)) continue;
+        if (!map.has(k)) map.set(k, {});
+        map.get(k)[id] = (map.get(k)[id] || 0) + lw;
+      }
+    }
+  }
+  kindAffinityCache.set(kinds, { lk, map });
+  return map;
+}
+function kindReach(text, prefs) {
+  const lk = prefs.learnedKeywords || {};
+  const kinds = prefs.learnedKinds || {};
+  const aff = kindAffinity(prefs);
+  const out = [];
+  for (const q of new Set(tokenize(text).map(stem))) {
+    if (lk[q] || !learnable(q) || !kinds[q]) continue;
+    const pull = {};
+    for (const k of Object.keys(kinds[q])) {
+      if (k === 'link' || kindShare(kinds[q], k) < 0.75) continue;
+      const a = aff.get(k);
+      if (!a) continue;
+      const top = Math.max(...Object.values(a));
+      const total = Object.values(a).reduce((s, v) => s + v, 0);
+      for (const [id, v] of Object.entries(a)) if (v >= 0.5 * top) pull[id] = Math.max(pull[id] || 0, (v / total) * Math.min(1, total / 6));
+    }
+    out.push({ matched: q, pull });
+  }
+  return out;
+}
+
+// One save's reaches, worked out once per field however many collections ask.
+function reachOf(prefs, product) {
+  const learned = prefs.learnedKeywords || {};
+  const tags = new Set((Array.isArray(product?.instagram?.hashtags) ? product.instagram.hashtags : []).map((h) => stem(normalizeText(h).replace(/\s+/g, ''))));
+  const fz = new Map();
+  const br = new Map();
+  const memo = new Map();
+  const gr = new Map();
+  return {
+    // The save's words in the small groups, with the topics of their groups: [[word, Set of topics]].
+    groups(field, text) {
+      if (!gr.has(field)) {
+        const gw = groupsOf();
+        const list = [];
+        for (const t of new Set(tokenize(text).map(stem))) {
+          const gs = gw.get(t);
+          if (gs) list.push([t, new Set([...gs].map((g) => g.split('|')[0]))]);
+        }
+        gr.set(field, list);
+      }
+      return gr.get(field);
+    },
+    fuzzy(field, text) {
+      if (!fz.has(field)) fz.set(field, fuzzyReach(text, learned, tags, memo));
+      return fz.get(field);
+    },
+    bridge(field, text) {
+      if (!br.has(field)) {
+        const list = [];
+        if (LAB.bridge) for (const r of bridgeReach(text, learned)) list.push({ ...r, factor: factor('bridge'), via: 'bridge' });
+        if (LAB.kindBridge) for (const r of kindReach(text, prefs)) list.push({ ...r, factor: factor('kind'), via: 'kind' });
+        br.set(field, list);
+      }
+      return br.get(field);
+    },
+  };
 }
 
 // Longer phrase matches dominate shorter ones in the same field ("camp chair" beats "chair").
@@ -879,9 +1201,13 @@ export function classify(product, context = {}) {
   }
   const recent = recentLessons(prefs, context.now, (t) => own.has(t));
   const scan = scanOf(fields, prefs);
-  const social = !!(product?.instagram || isSocialHost(product?.host || ''));
+  // Per save, for every candidate: whether it's a post (vocabSocial), and (lab) the learned words its
+  // words reach without holding them (fuzzy, bridge, kindBridge, groups).
+  scan.social = !!(product?.instagram || isSocialHost(product?.host || ''));
+  scan.reach = LAB.fuzzy || LAB.bridge || LAB.kindBridge || LAB.groups ? reachOf(prefs, product) : null;
+  const social = scan.social;
   candidates.forEach((cand, i) => {
-    for (const m of collectMatches(cand, i, scan, recent, social)) all.push(m);
+    for (const m of collectMatches(cand, i, scan, recent)) all.push(m);
   });
   all = applyDominance(all);
   // A collection named for a topic owns that topic's words: "Claude" says your AI collection, not
@@ -1022,7 +1348,7 @@ export function classify(product, context = {}) {
     const mine = all.filter((m) => candidates[m.candidateIndex] === top.cand);
     const single = (m) => !(m.kind === 'learned' && m.keyword.includes(' '));
     const words = new Set(mine.filter(single).map((m) => m.keyword));
-    const leading = mine.some((m) => single(m) && (m.field === 'title' || m.field === 'creator' || m.kind !== 'learned'));
+    const leading = mine.some((m) => single(m) && (m.field === 'title' || m.field === 'creator' || (m.kind !== 'learned' && m.kind !== 'group')));
     const who = (prefs.learnedKeywords || {})[fields.creator];
     const account = !!who && top.cand.id && who[top.cand.id] >= 2 * LESSON.light && learnedWeight(who, top.cand.id) >= 0.75 * who[top.cand.id];
     const named = account || mine.some((m) => m.kind === 'strong' || m.kind === 'name' || m.field === 'instagramCollection');
