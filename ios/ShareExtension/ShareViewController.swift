@@ -191,7 +191,7 @@ final class ShareState {
         guard let read, !read.isCancelled else { return }
         readSkipped = true
         savingLabel = "Saving shared content"
-        read?.cancel()
+        read.cancel()
     }
     /// Done or Undo was tapped: the sheet is on its way out, so a second tap does nothing.
     private(set) var closing = false
@@ -610,7 +610,8 @@ struct ShareCard: View {
                     Spacer()
                     PrimarySlab("Try again", symbol: "arrow.clockwise") { state.retry() }
                 }
-                if case .saved = state.phase, state.ready {
+                // Typing a note: the keyboard takes half the sheet, so the destinations step aside (no clipped row).
+                if case .saved = state.phase, state.ready, !noteFocused {
                     Group {
                         if let shelf = state.shelf { groups(shelf) } else { libraries }
                     }

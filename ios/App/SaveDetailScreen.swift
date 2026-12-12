@@ -525,9 +525,12 @@ struct SaveDetailScreen: View {
             let ingredients = d?["ingredients"]?.array?.compactMap(\.string) ?? []
             if !ingredients.isEmpty {
                 card("Ingredients", drafted: isDrafted("ingredients")) {
-                    ProgressView(value: Double(checked.intersection(ingredients.indices).count), total: Double(ingredients.count))
-                        .tint(t.kind("recipe")).padding(.bottom, 8)
-                        .accessibilityLabel("Ingredients checked")
+                    // Shown once something is checked: at 0% it was an empty hairline.
+                    if !checked.isEmpty {
+                        ProgressView(value: Double(checked.intersection(ingredients.indices).count), total: Double(ingredients.count))
+                            .tint(t.kind("recipe")).padding(.bottom, 8)
+                            .accessibilityLabel("Ingredients checked")
+                    }
                     ForEach(Array(ingredients.enumerated()), id: \.offset) { i, line in
                         let on = checked.contains(i)
                         Button {
