@@ -181,7 +181,7 @@ test('your keyword beats a collection you do not have yet', async () => {
 });
 
 // --- learning kinds and skipping everyday words (QA 2026-10-30) ---------------------------------
-import { learnedKindOf, learnKindFromCorrection, salientTerms } from '../keepsake/src/shared/categorizer.js';
+import { learnedKindOf, learnKindFromCorrection, salientTerms, stem } from '../keepsake/src/shared/categorizer.js';
 
 const igPost = (caption, extra = {}) => ({ isInstagram: true, host: 'www.instagram.com', url: 'https://www.instagram.com/reel/x/', title: caption.split('\n')[0], description: caption, instagram: { caption, hashtags: [...caption.matchAll(/#(\w+)/g)].map((m) => m[1].toLowerCase()) }, ...extra });
 
@@ -254,11 +254,15 @@ test('one move ends an old habit: the next save like it follows the move at once
   // Long after, with nothing fresh, one odd move hasn't erased the habit: the five kept saves speak again.
   const later = classify({ title: 'Gooseneck kettle matte' }, { collections, prefs: p, now: Date.now() + 400 * DAY });
   assert.equal(later.collectionId || later.suggested?.collectionId, desk.id);
-  // Only the collection it was moved out of was held back: another collection's learning is untouched.
-  let q = learnFromConfirmation({ title: 'Gooseneck kettle travel' }, camp.id, emptyPrefs());
-  q = learnFromCorrection({ title: 'Gooseneck kettle copper' }, desk.id, coffee.id, q);
+  // Only the collection it was moved out of was held back: another collection's learning is untouched,
+  // just as if the move had come from nowhere. (Trip prep keeps three kettles, so "kettle" still pulls
+  // there under nb's ratios, where Coffee setup holds the rest.)
+  let q = emptyPrefs();
+  for (let i = 0; i < 3; i++) q = learnFromConfirmation({ title: 'Gooseneck kettle travel' }, camp.id, q);
   const score = (prefs, id) => classify({ title: 'Gooseneck kettle matte' }, { collections, prefs }).alternatives.find((a) => a.collectionId === id)?.score || 0;
-  assert.ok(score(q, camp.id) > 0, 'Trip prep still pulls');
+  const moved = learnFromCorrection({ title: 'Gooseneck kettle copper' }, desk.id, coffee.id, q);
+  assert.ok(score(moved, camp.id) > 0, 'Trip prep still pulls');
+  assert.equal(score(moved, camp.id), score(learnFromCorrection({ title: 'Gooseneck kettle copper' }, null, coffee.id, q), camp.id), 'and as much as it would have anyway');
 });
 
 test('recent moves count more than old ones, and fade with time', () => {
@@ -323,7 +327,11 @@ test('filler words deep in a caption never file a post by themselves', () => {
 
 test('an account whose posts you turn into Workouts teaches the kind', () => {
   const by = (caption) => ({ ...igPost(caption), instagram: { ...igPost(caption).instagram, creator: 'coachkim' } });
-  const prefs = learnKindFromCorrection({ ...by('Try this tomorrow morning'), kind: 'workout' }, 'link', 'workout', emptyPrefs());
+  // Two changes: a clear lesson teaches 1.5 since the sorter's weights-s15 change (categorizer.js SHIPPED),
+  // under the 2 a learned kind needs, so one post you once made a Workout doesn't make the account's next one.
+  let prefs = learnKindFromCorrection({ ...by('Try this tomorrow morning'), kind: 'workout' }, 'link', 'workout', emptyPrefs());
+  assert.equal(learnedKindOf(by('Something different today'), prefs), null, 'not on one change');
+  prefs = learnKindFromCorrection({ ...by('Leg day, no excuses'), kind: 'workout' }, 'link', 'workout', prefs);
   assert.equal(learnedKindOf(by('Something different today'), prefs)?.kind, 'workout');
   assert.equal(learnedKindOf(igPost('Something different today'), prefs), null);
 });
@@ -341,7 +349,8 @@ test('a post is not filed on one everyday learned word; a product’s one word s
 
 test('a caption’s telling words are learned, not only its first line; contractions never are', () => {
   const terms = salientTerms(igPost('You’ll love this one\nSlow braised short ribs with polenta, I’ll send the recipe'));
-  assert.ok(terms.includes('braised') && terms.includes('polenta'));
+  // As stems: "braised" (and "braising") are learned as "brais".
+  assert.ok(terms.includes(stem('braised')) && terms.includes('polenta'), terms.join(' '));
   for (const w of ["you'll", "i'll", 'send']) assert.ok(!terms.includes(w), w);
 });
 

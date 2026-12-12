@@ -27,7 +27,7 @@ import { pathToFileURL } from 'node:url';
 import { loadChallenge, accepted } from './lib/cases.mjs';
 import { sharedProduct, libraryFor, outcomeOf } from './lib/firstpass.mjs';
 import { saveCapture } from '../../keepsake/src/shared/capture.js';
-import { setSorterLab, learnFromSaves, emptyPrefs } from '../../keepsake/src/shared/categorizer.js';
+import { setSorterLab, SHIPPED, learnFromSaves, emptyPrefs } from '../../keepsake/src/shared/categorizer.js';
 import { score as scorecard } from './scorecard.mjs';
 import { VARIANTS, SHORTLIST, ROUND2 } from './sorter-variants.mjs';
 
@@ -109,7 +109,7 @@ export async function runLab({ variants = Object.keys(VARIANTS), suites = ['chal
       if (suites.includes('warm')) row.warm = await warmSuite(wide, verbose);
       if (suites.includes('real') && exportData) row.real = await realSuite(exportData, since);
     } finally {
-      setSorterLab({});
+      setSorterLab(SHIPPED);
     }
     out[v] = row;
   }

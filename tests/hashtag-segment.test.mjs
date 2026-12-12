@@ -2,7 +2,7 @@
 // and the shipped sorter unchanged while the lab switches are off.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { segmentHashtag, classify, setSorterLab, salientTerms } from '../keepsake/src/shared/categorizer.js';
+import { segmentHashtag, classify, setSorterLab, SHIPPED, salientTerms } from '../keepsake/src/shared/categorizer.js';
 
 test('squashed hashtags split into their words, from the built-in vocabulary', () => {
   assert.deepEqual(segmentHashtag('mealprepideas'), ['meal', 'prep', 'ideas']);
@@ -22,7 +22,7 @@ test('words of your own split a tag the built-in words cannot', () => {
   assert.deepEqual(segmentHashtag('zorbleflips', (w) => w === 'zorble' || w === 'flips'), ['zorble', 'flips']);
 });
 
-test('with the lab switches off, sorting and learning are exactly as shipped', () => {
+test('with the lab switches off (the engine before SHIPPED), sorting and learning are exactly as before', () => {
   const post = {
     title: 'Glute day', host: 'www.instagram.com', isInstagram: true,
     instagram: { caption: 'Glute day #legday #mealprepideas #fyp', creator: 'coach', hashtags: ['legday', 'mealprepideas', 'fyp'] },
@@ -35,4 +35,5 @@ test('with the lab switches off, sorting and learning are exactly as shipped', (
   setSorterLab({});
   assert.deepEqual([JSON.stringify(classify(post, ctx)), JSON.stringify(salientTerms(post))], before);
   assert.ok(lab.includes('meal prep'), lab);
+  setSorterLab(SHIPPED);
 });

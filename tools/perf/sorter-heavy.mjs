@@ -3,9 +3,11 @@
 // thousand classify() calls on long captions, the wide and challenge cases, shop pages and odd input.
 // Prints the time per call and a hash of every answer, so a speed change can prove it changed nothing.
 //
-//   node tools/perf/sorter-heavy.mjs [--module <categorizer.js>] [--reps 3] [--write out.json] [--compare out.json]
+//   node tools/perf/sorter-heavy.mjs [--module <categorizer.js>] [--lab <variant>] [--reps 3] [--write out.json] [--compare out.json]
 //
 // --module scores another copy of the engine (a checkout of main, say) on the same saves.
+// --lab runs one of tools/qa/sorter-variants.mjs's variants instead of the switches the app ships
+// (--lab base: the engine before SHIPPED).
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -18,6 +20,11 @@ const modPath = resolve(arg('module', join(here, '../../keepsake/src/shared/cate
 const reps = Number(arg('reps', 3));
 const postCount = Number(arg('posts', 400));
 const cat = await import(pathToFileURL(modPath).href);
+if (arg('lab')) {
+  const { VARIANTS } = await import('../qa/sorter-variants.mjs');
+  if (!VARIANTS[arg('lab')]) throw new Error(`no variant ${arg('lab')}`);
+  cat.setSorterLab(VARIANTS[arg('lab')]);
+}
 
 // Seeded, so every run (and every copy of the engine) sees the same library and saves.
 function rng(seed) {

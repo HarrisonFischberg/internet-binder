@@ -1,8 +1,8 @@
 // Lab only (categorizer.js LAB.exemplars): past saves kept whole, so the saves most like a new one can
-// vote. Off in the app; these check the store stays bounded and follows moves and merges.
+// vote. Off in the app (not in SHIPPED); these check the store stays bounded and follows moves and merges.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { setSorterLab, emptyPrefs, learnFromCorrection, learnFromSaves, forgetCollection, exemplarVote, classify } from '../keepsake/src/shared/categorizer.js';
+import { setSorterLab, SHIPPED, emptyPrefs, learnFromCorrection, learnFromSaves, forgetCollection, exemplarVote, classify } from '../keepsake/src/shared/categorizer.js';
 
 const post = (id, caption, creator = '') => ({ id, title: caption.split(/[.!?]/)[0], url: `https://www.instagram.com/p/${id}/`, instagram: { caption, creator, hashtags: [...caption.matchAll(/#(\w+)/g)].map((m) => m[1]) } });
 
@@ -19,7 +19,7 @@ test('exemplars are kept only with the lab switch, bounded, and replaced when a 
     assert.ok(merged.exemplars.every((e) => e.c === 'food'));
     assert.equal(forgetCollection(prefs, 'baking').exemplars.length, 2);
   } finally {
-    setSorterLab({});
+    setSorterLab(SHIPPED);
   }
 });
 
@@ -42,6 +42,6 @@ test('the nearest past saves vote; one shared word is not a likeness', () => {
     const cl = classify(post('q', 'Our farmhouse remodel bathroom week #remodel #farmhouse'), { collections: [{ id: 'home', name: 'Home' }, { id: 'garden', name: 'Garden' }], prefs });
     assert.ok(Array.isArray(cl.alternatives));
   } finally {
-    setSorterLab({});
+    setSorterLab(SHIPPED);
   }
 });

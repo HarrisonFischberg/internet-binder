@@ -1,6 +1,6 @@
-// Lab-only vocabulary for collections named for a topic (tools/qa/sorter-lab.mjs, variants "vocab-*").
-// Nothing here is used unless the lab turns a switch on in categorizer.js's LAB object, so the app runs
-// exactly as before. Written from first principles: the words people put in posts about each topic and
+// More vocabulary for collections named for a topic (tools/qa/sorter-lab.mjs, variants "vocab-*"). Used
+// through the switches in categorizer.js's LAB object; the app ships the vocab-best set (categorizer.js
+// SHIPPED: every addition but vocabCurious and vocabTokens, and of the new topics only Road trip). Written from first principles: the words people put in posts about each topic and
 // the names they give such collections, not from any test caption.
 
 // More names a person gives a collection for a topic (switch: vocabAliases). normalizeName drops

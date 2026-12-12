@@ -1,5 +1,5 @@
-// Small groups of related everyday words, for the sorter's lab (categorizer.js, LAB.clusters /
-// LAB.bridge). Each group sits under one of the topics in topics.js ("Food & cooking|pasta"), so a
+// Small groups of related everyday words, for the sorter (categorizer.js LAB.groups, which the app ships;
+// LAB.clusters / LAB.bridge stay lab only). Each group sits under one of the topics in topics.js ("Food & cooking|pasta"), so a
 // collection named for that topic can reach its words, and a collection named anything ("Nice products")
 // can reach a group once a few of the group's words were filed there. Single words only, written from
 // general knowledge, not from any library or test case. Kept small: one string per group.

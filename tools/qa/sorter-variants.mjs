@@ -1,12 +1,15 @@
 // Sorter ideas the lab (tools/qa/sorter-lab.mjs) scores side by side. Each entry is a set of switches
-// for categorizer.js's LAB object; `base` is the engine exactly as it ships. An idea earns a place in
+// for categorizer.js's LAB object. `base` ({}) is the engine before SHIPPED (the switches the app runs
+// with since December 2026, r2-nb-soft); `shipped` is the engine as it ships. An idea earns a place in
 // the engine only when it helps on the person's own library (the scorecard on their export), not just
 // on the synthetic suites.
+import { SHIPPED } from '../../keepsake/src/shared/categorizer.js';
 //
 // vocab-*: the built-in topic and shopping vocabulary (keepsake/src/shared/topic-vocab.js).
 const VOCAB_ALL = { vocabAliases: true, vocabWords: true, vocabTrim: true, vocabTopics: true, vocabJoin: true, vocabTax: true, vocabSocial: true };
 export const VARIANTS = {
   base: {},
+  shipped: SHIPPED,
   // When to file and when to leave in Review (tools/qa/calibration-curve.mjs prints the trade-off).
   // A post filed on one word only, however many fields it shows in, waits in Review.
   'calibration-single': { calSingleWord: true },
@@ -298,7 +301,7 @@ Object.assign(VARIANTS, {
 
 // What `--variants shortlist` runs: the engine as it ships, each branch's recommended variant, and the combos.
 export const SHORTLIST = [
-  'base',
+  'base', 'shipped',
   'vocab-best', 'text-mix-laugh', 'cooccur-groups1', 'hashtags-field-learn-cap-w2', 'ranking-fill-mix', 'weights-s15',
   'calibration-breadth', 'calibration-single', 'nb-llr', 'learning-cap24-norm05', 'creator-strong', 'exemplars-tiles-veto',
   'combo-a', 'combo-b', 'combo-c', 'combo-d', 'combo-e', 'combo-all', 'combo-a-nocal',
@@ -322,7 +325,7 @@ Object.assign(VARIANTS, {
 for (const [label] of core) VARIANTS[`r2-nb-minus-${label.split('-')[0]}`] = combo(`r2-nb-minus-${label}`, [...core.filter(([l]) => l !== label), nb]);
 
 export const ROUND2 = [
-  'base', 'combo-a-nocal', 'combo-d',
+  'base', 'shipped', 'combo-a-nocal', 'combo-d',
   'r2-nb', 'r2-nb-soft', 'r2-nb-single', 'r2-learn', 'r2-nb-learn', 'r2-all',
   ...core.map(([label]) => `r2-nb-minus-${label.split('-')[0]}`),
 ];
