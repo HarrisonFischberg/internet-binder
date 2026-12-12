@@ -402,6 +402,9 @@ function sanitizeFiling(f) {
     type: sanitizeText(f.type, 40), topic: sanitizeText(f.topic, 60), secondary: words(f.secondary, 4, 40),
     evidence: words(f.evidence, 4, 120), alsoFits: words(f.alsoFits, 3, 64), uncertainty: sanitizeText(f.uncertainty, 200),
     outcome: ['filed', 'review', 'kept'].includes(f.outcome) ? f.outcome : '', collectionId: typeof f.collectionId === 'string' ? sanitizeText(f.collectionId, 64) : null,
+    // Asked in the share sheet (filing.js suggestHomes), and why the pick wasn't sure enough to file.
+    // input: a fingerprint of the save's text it read (filing.js filingInputMark).
+    ...(f.from === 'share' ? { from: 'share', unsure: sanitizeText(f.unsure, 200), input: sanitizeText(f.input, 30) } : {}),
   };
 }
 

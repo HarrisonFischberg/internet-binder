@@ -163,6 +163,12 @@ final class ShareState {
     private(set) var picks: [Destination] = []
     /// Whether the sorter ranked any of them; if not, they're the places you file to most, and the sheet says so.
     private(set) var picksSorted = false
+    /// AI's read of where it goes (Library.suggestHomes), asked while the tiles are on screen.
+    private var aiRead: Task<Void, Never>?
+    /// When AI last reordered the tiles, and what they were before: a tap in the moment after was aimed
+    /// at the tile that was there.
+    private var reorderedAt: ContinuousClock.Instant?
+    private var shownBefore: [Destination] = []
     /// The choices can be drawn in their final shape: at once when it filed itself, and once the groups
     /// are read when it's waiting in Review (the tiles need them).
     private(set) var ready = false
@@ -275,6 +281,7 @@ final class ShareState {
                 destinationLabel = "Review"
                 picks = Library.picks(likely: result.likely, destinations: destinations, counts: shelfPreview.counts, recent: shelfPreview.recent)
                 picksSorted = picks.contains { result.likely.contains($0.value) }
+                if !picks.isEmpty { askAI(library, id: s.id, likely: result.likely) }
             }
             ready = true
             library.trim()
@@ -321,8 +328,46 @@ final class ShareState {
     /// Puts it in a group, then shows the two libraries again with where it went.
     func put(_ d: Destination) { put(d.value, d.label) }
 
+    /// A tile tapped. Within a moment of AI reordering them, the tap was aimed at the tile that was in
+    /// that place before (people tap 2 to 12 seconds after saving, so the two can meet).
+    func putPick(_ d: Destination) {
+        if let at = reorderedAt, ContinuousClock.now - at < .milliseconds(450),
+           let i = picks.firstIndex(of: d), i < shownBefore.count {
+            put(shownBefore[i])
+        } else {
+            put(d)
+        }
+    }
+
+    /// While the tiles are on screen, AI reads where it goes: Claude Haiku on your key, with Prefer
+    /// my key on (Apple's model isn't asked). An answer before your tap puts its homes on the first tiles;
+    /// after a tap, Done or Undo it's dropped. It never files anything, so nothing changes without you.
+    private func askAI(_ library: Library, id: String, likely: [String]) {
+        let session = self.session
+        aiRead = Task { [weak self] in
+            ShareTrace.note(session, "ai asked")
+            let answer = await library.suggestHomes(for: id)
+            guard let self else { return }
+            guard let answer else { ShareTrace.note(session, "ai no answer"); return }
+            let late = self.touched || self.closing || Task.isCancelled || self.destination != Self.review
+            ShareTrace.note(session, "ai \(answer.by) in \(answer.ms) ms\(answer.sure ? " sure" : ""), \(late ? "after" : "before") your tap")
+            guard !late else { return }
+            let ranked = answer.ids + likely.filter { !answer.ids.contains($0) }
+            let next = Library.picks(likely: ranked, destinations: self.destinations, counts: self.shelfPreview.counts, recent: self.shelfPreview.recent)
+            guard !next.isEmpty, next != self.picks else { return }
+            self.shownBefore = self.picks
+            self.reorderedAt = .now
+            withAnimation(.easeInOut(duration: 0.2)) {
+                self.picks = next
+                self.picksSorted = true
+            }
+            library.trim()
+        }
+    }
+
     private func put(_ value: String, _ label: String) {
         guard let save, let library else { return }
+        aiRead?.cancel()
         touched = true
         destination = value
         destinationLabel = label
@@ -335,6 +380,7 @@ final class ShareState {
     /// Not sure yet: it waits in Review, where Internet Binder suggests a home later.
     func toReview() {
         guard let save, let library, destination != Self.review else { shelf = nil; return }
+        aiRead?.cancel()
         touched = true
         destination = Self.review
         destinationLabel = "Review"
@@ -357,6 +403,7 @@ final class ShareState {
     func undo() {
         guard !closing else { return }
         closing = true
+        aiRead?.cancel()
         ShareTrace.note(session, "Undo")
         Haptic.undo()
         guard let save, let library else { finish(); return }
@@ -389,6 +436,7 @@ final class ShareState {
     func done() {
         guard !closing else { return }
         closing = true
+        aiRead?.cancel()
         ShareTrace.note(session, "Done")
         // A firm press you can't miss; the sheet goes as soon as it has played.
         Haptic.filed()
@@ -671,7 +719,7 @@ struct ShareCard: View {
             let tiles = large ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(alignment: .top, spacing: 10))
             tiles {
                 ForEach(state.picks) { d in
-                    Button { state.put(d) } label: { large ? AnyView(pickRow(d)) : AnyView(pickTile(d)) }
+                    Button { state.putPick(d) } label: { large ? AnyView(pickRow(d)) : AnyView(pickTile(d)) }
                         .buttonStyle(PressStyle())
                         .accessibilityHint("Puts it here.")
                 }
