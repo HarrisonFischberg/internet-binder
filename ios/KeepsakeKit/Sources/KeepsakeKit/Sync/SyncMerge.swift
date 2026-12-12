@@ -85,6 +85,11 @@ enum SyncMerge {
         let b = base["corrections"] as? [Any] ?? [], l = local["corrections"] as? [Any] ?? [], r = remote["corrections"] as? [Any] ?? []
         let added = l.filter { c in !b.contains { SyncJSON.same($0, c) } && !r.contains { SyncJSON.same($0, c) } }
         out["corrections"] = Array((r + added).suffix(200))
+        // termStyle 2 says the learned words are written with the light stemmer (categorizer.js restemPrefs),
+        // and the app rewrites a library without it once. So once any side has it, the merge keeps it: a
+        // device not yet updated may drop it, and rewriting words already written that way would spoil them
+        // ("embed" becomes "emb"). Words such a device adds in the old spelling stay as they are.
+        if [base, local, remote].contains(where: { ($0["termStyle"] as? NSNumber)?.intValue == 2 }) { out["termStyle"] = 2 }
         return out
     }
 

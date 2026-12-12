@@ -18,7 +18,7 @@
 import { uid, nowIso, sanitizeText, sanitizeMultiline, sanitizeUrl, deepMerge, hostnameOf, prettyRetailer, decodeEntities, hasEntities } from './util.js';
 import { normalizeUrl, cleanUrl } from './url.js';
 import { DEFAULT_TAXONOMY } from './taxonomy.js';
-import { emptyPrefs, findSimilarCollection, normalizeName, learnFromCorrection, learnFromConfirmation, learnFromSaves, learnKindFromCorrection, forgetCollection } from './categorizer.js';
+import { emptyPrefs, findSimilarCollection, normalizeName, learnFromCorrection, learnFromConfirmation, learnFromSaves, learnKindFromCorrection, forgetCollection, restemPrefs } from './categorizer.js';
 import { memoryRecordBackend, STORES } from './db.js';
 import { isKind, kindOf, sanitizeDetails, recipeOrWorkout, needsCollection, STATUSES } from './kinds.js';
 import { makeGoal, makeCheckin } from './goals.js';
@@ -516,6 +516,15 @@ export function createStore(kv, db = memoryRecordBackend()) {
     const [r] = await db.update('kv', [name], (rec) => ({ key: name, value: fn(rec ? rec.value : structuredClone(fallback)) }));
     return r.value;
   };
+  // What the sorter learned, as this build writes its words. A library learned before the light stemmer
+  // (no termStyle 2: an older build, a backup or a sync from a device not yet updated) is rewritten once,
+  // in one transaction, the first time it's read here (categorizer.js restemPrefs, which does nothing to a
+  // library already marked, so two contexts reading at once can't rewrite it twice).
+  async function loadPrefs() {
+    const stored = { ...emptyPrefs(), ...((await kvGet('prefs', null)) || {}) };
+    if (restemPrefs(stored) === stored) return stored;
+    return { ...emptyPrefs(), ...(await kvUpdate('prefs', emptyPrefs(), (p) => restemPrefs({ ...emptyPrefs(), ...(p || {}) }))) };
+  }
   // The AI change log: one kv record per entry, oldest first by time.
   const aiLogKey = (id) => `aiLog:${id}`;
   const aiLogRecords = async () => (await db.all('kv')).filter((r) => r.key.startsWith('aiLog:') && r.value).sort((a, b) => (String(a.value.at) < String(b.value.at) ? -1 : 1));
@@ -546,7 +555,7 @@ export function createStore(kv, db = memoryRecordBackend()) {
 
   async function readAll() {
     const [{ meta, settings, secrets }, items, collections, prefs, importHistory, goals] = await Promise.all([
-      readSettings(), db.all('items'), db.all('collections'), kvGet('prefs', null), kvGet('importHistory', null), db.all('goals'),
+      readSettings(), db.all('items'), db.all('collections'), loadPrefs(), kvGet('importHistory', null), db.all('goals'),
     ]);
     return {
       meta,
@@ -555,7 +564,7 @@ export function createStore(kv, db = memoryRecordBackend()) {
       // The Trash, newest first, from the same read (the dashboard used to read every item a second time).
       trash: items.filter((i) => i.deletedAt).sort((a, b) => (a.deletedAt < b.deletedAt ? 1 : -1)),
       goals: goals.filter((g) => !g.deletedAt),
-      prefs: { ...emptyPrefs(), ...(prefs || {}) },
+      prefs,
       settings,
       importHistory: importHistory || { instagram: {} },
       secrets,
@@ -668,6 +677,7 @@ export function createStore(kv, db = memoryRecordBackend()) {
         await splitAiLog();
         if (!(await db.count('collections'))) await db.put('collections', Object.values(defaultCollections()));
         if (!(await db.get('kv', 'prefs'))) await kvSet('prefs', emptyPrefs());
+        await loadPrefs();
         if (!(await db.get('kv', 'importHistory'))) await kvSet('importHistory', { instagram: {} });
         const textRepaired = raw[KEYS.meta]?.textRepairedAt ? null : await repairEncodedText();
         const kindCollections = raw[KEYS.meta]?.kindCollectionsRemovedAt ? null : await removeKindCollections();
@@ -1015,13 +1025,15 @@ export function createStore(kv, db = memoryRecordBackend()) {
 
     // -- prefs & settings --
     async getPrefs() {
-      return { ...emptyPrefs(), ...((await kvGet('prefs', null)) || {}) };
+      return loadPrefs();
     },
+    // `prefs` and a patch's learned words come from this build (getPrefs, learnFromCorrection), so they're
+    // written as they are; only what was stored the old way underneath is rewritten first.
     async setPrefs(prefs) {
-      return kvSet('prefs', { ...emptyPrefs(), ...prefs });
+      return kvSet('prefs', restemPrefs({ ...emptyPrefs(), ...prefs }));
     },
     async updatePrefs(patch) {
-      return kvUpdate('prefs', emptyPrefs(), (prefs) => ({ ...emptyPrefs(), ...prefs, ...patch }));
+      return kvUpdate('prefs', emptyPrefs(), (prefs) => ({ ...restemPrefs({ ...emptyPrefs(), ...prefs }), ...patch }));
     },
     async getSettings() {
       return (await readSettings()).settings;
@@ -1141,7 +1153,7 @@ export function createStore(kv, db = memoryRecordBackend()) {
     // Every save is exported, including the Trash (with deletedAt), so a backup restores everything.
     async exportJSON() {
       const [items, collections, prefs, importHistory, { settings }, goals, checkins] = await Promise.all([
-        db.all('items'), db.all('collections'), kvGet('prefs', emptyPrefs()), kvGet('importHistory', { instagram: {} }), readSettings(), db.all('goals'), db.all('checkins'),
+        db.all('items'), db.all('collections'), loadPrefs(), kvGet('importHistory', { instagram: {} }), readSettings(), db.all('goals'), db.all('checkins'),
       ]);
       return {
         format: 'keepsake-export',
@@ -1317,8 +1329,12 @@ export function defaultCollections() {
   return out;
 }
 
+// A backup's learned words are rewritten the way this build writes them before they're added in: one
+// from an older build (no termStyle 2) is restemmed, one from this build is taken as it is. So words from
+// both sides meet in one spelling, and the result is marked once.
 function mergePrefs(base, incoming, idMap) {
-  const out = { ...emptyPrefs(), ...base };
+  const out = restemPrefs({ ...emptyPrefs(), ...base });
+  incoming = restemPrefs(incoming);
   const map = (id) => idMap.get(id) || id;
   out.learnedKeywords = { ...(out.learnedKeywords || {}) };
   for (const [term, entry] of Object.entries(incoming.learnedKeywords || {})) {
@@ -1416,6 +1432,8 @@ export function validateExport(payload) {
       corrections: (Array.isArray(p.corrections) ? p.corrections : []).slice(-200).filter((c) => c && typeof c === 'object'),
       confidenceThreshold: Number.isFinite(Number(p.confidenceThreshold)) ? Math.max(0.2, Math.min(0.95, Number(p.confidenceThreshold))) : 0.6,
       autoCreateCollections: p.autoCreateCollections !== false,
+      // How its learned words are written (categorizer.js restemPrefs): only the one value this build writes.
+      ...(p.termStyle === 2 ? { termStyle: 2 } : {}),
     };
     const lk = p.learnedKeywords && typeof p.learnedKeywords === 'object' ? p.learnedKeywords : {};
     let n = 0;

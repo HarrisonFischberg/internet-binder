@@ -518,7 +518,7 @@ struct LearnedScreen: View {
                 } else {
                     Section {
                         Text(summary(l)).font(.subheadline).foregroundStyle(.secondary)
-                    }
+                    } footer: { Text("Words are shown as Internet Binder keeps them: “cooking” and “cooked” are both “cook”, and a few are cut short (“dancing” is “danc”).") }
                     ForEach(groups, id: \.name) { g in
                         Section(g.name) {
                             ForEach(g.terms, id: \.self) { t in
