@@ -2371,7 +2371,8 @@ export function learnFromCorrection(product, fromId, toId, prefs, options = {}) 
 }
 
 function copyForLearning(prefs) {
-  // A library learned before the light stemmer is rewritten first, so new words and old are written alike.
+  // Lab only (LAB.stem): a library learned without the light stemmer is rewritten first, so new words and
+  // old are written alike. In the app this does nothing.
   const next = restemPrefs({ ...emptyPrefs(), ...(prefs || {}) });
   next.learnedKeywords = { ...(next.learnedKeywords || {}) };
   next.learnedKinds = { ...(next.learnedKinds || {}) };
