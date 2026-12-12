@@ -119,6 +119,8 @@ public final class Library: @unchecked Sendable {
             _ = try? await core.call("store.learnFromLibrary")
             // Once: posts wrongly made products, which you took off the Wish List, are posts again.
             _ = try? await core.call("undoWishStamps")
+            // Once: saves written with their cover picture twice keep it once (RecordDatabase.packStoredPictures).
+            _ = try? db.packStoredPictures()
         }
     }
 

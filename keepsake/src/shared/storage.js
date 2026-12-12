@@ -1342,10 +1342,12 @@ export function packImages(item) {
 }
 
 export function unpackImages(raw) {
-  if (!Number.isInteger(raw.coverAt) || typeof raw.image !== 'string' || !raw.image) return raw;
-  const images = Array.isArray(raw.images) ? [...raw.images] : [];
-  images.splice(Math.max(0, Math.min(raw.coverAt, images.length)), 0, raw.image);
+  if (!raw || !Number.isInteger(raw.coverAt)) return raw;
   const { coverAt, ...rest } = raw;
+  if (typeof raw.image !== 'string' || !raw.image) return rest;
+  const images = Array.isArray(raw.images) ? [...raw.images] : [];
+  // Already there (a device that doesn't know coverAt changed the pictures and left it behind): once is enough.
+  if (!images.includes(raw.image)) images.splice(Math.max(0, Math.min(coverAt, images.length)), 0, raw.image);
   return { ...rest, images };
 }
 

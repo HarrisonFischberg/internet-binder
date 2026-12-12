@@ -202,6 +202,7 @@ extension RecordDatabase {
             guard let body = try String.fetchOne(db, sql: "SELECT body FROM \"\(s.table)\" WHERE key = ?", arguments: [id.key]) else { return }
             let filled = try SyncRecord(id: id, body: body, pictures: pictures).stored()
             try upsert(db, s, store: id.store, body: filled, track: false)
+            if id.store == "items" { try packPictures(db, key: id.key) }
         }
     }
 
@@ -238,6 +239,8 @@ extension RecordDatabase {
             return
         }
         try upsert(db, try spec(id.store), store: id.store, body: body, track: false)
+        // A device that still writes the cover picture twice sent this: kept once here all the same.
+        if id.store == "items" { try packPictures(db, key: id.key) }
     }
 
     /// Whether writing `value` as the settings changes the synced AI settings.

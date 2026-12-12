@@ -26,7 +26,13 @@
   const factOf = (item) => {
     try { return KeepsakeCore.kinds.keyFact(item, { formatPrice: KeepsakeCore.util.formatPrice }) || ''; } catch { return ''; }
   };
-  const row = (store, r) => (store === 'items' ? [JSON.stringify(r), factOf(r)] : JSON.stringify(r));
+  // A save's cover picture is usually also its first gallery picture, and a picture saved on this device is
+  // a data: URL of ~35 KB, so every save was stored (and sent to iCloud) with its picture twice. Saves are
+  // stored the way exports already write them (storage.js packImages: the gallery copy left out, coverAt
+  // says where it goes back) and read back whole, so the shared code never sees the difference.
+  const stored = (store, r) => JSON.stringify(store === 'items' ? S.packImages(r) : r);
+  const loaded = (store, r) => (store === 'items' ? S.unpackImages(r) : r);
+  const row = (store, r) => (store === 'items' ? [stored(store, r), factOf(r)] : stored(store, r));
 
   // What your AI provider may read besides its own answer (understand.js), through the host, which allows
   // them only while Optional AI is on with a key: the shop page its web search found for a product
@@ -78,9 +84,9 @@
     const emit = (stores) => listeners.forEach((fn) => fn({ stores }));
     return {
       kind: 'sqlite',
-      async all(store) { return JSON.parse(n.all(store)); },
-      async get(store, key) { const s = n.get(store, String(key)); return s == null ? undefined : JSON.parse(s); },
-      async byIndex(store, index, value) { return JSON.parse(n.byIndex(store, index, value == null ? '' : String(value))); },
+      async all(store) { const list = JSON.parse(n.all(store)); return store === 'items' ? list.map(S.unpackImages) : list; },
+      async get(store, key) { const s = n.get(store, String(key)); return s == null ? undefined : loaded(store, JSON.parse(s)); },
+      async byIndex(store, index, value) { const list = JSON.parse(n.byIndex(store, index, value == null ? '' : String(value))); return store === 'items' ? list.map(S.unpackImages) : list; },
       async count(store) { return n.count(store); },
       async put(store, records) { if (!records.length) return; check(n.put(store, JSON.stringify(records.map((r) => row(store, r))))); emit([store]); },
       async remove(store, keys) { if (!keys.length) return; check(n.remove(store, JSON.stringify(keys))); emit([store]); },
@@ -92,10 +98,10 @@
           const results = [];
           for (const key of keys) {
             const raw = n.get(store, String(key));
-            const next = fn(raw == null ? undefined : JSON.parse(raw));
+            const next = fn(raw == null ? undefined : loaded(store, JSON.parse(raw)));
             if (next === undefined) continue;
             if (next === null) { if (raw != null) ops.push([String(key), raw, null]); continue; }
-            ops.push([String(key), raw == null ? null : raw, JSON.stringify(next), store === 'items' ? factOf(next) : null]);
+            ops.push([String(key), raw == null ? null : raw, stored(store, next), store === 'items' ? factOf(next) : null]);
             results.push(structuredClone(next));
           }
           if (!ops.length) return results;

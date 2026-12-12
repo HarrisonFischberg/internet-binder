@@ -246,6 +246,50 @@ public final class RecordDatabase: @unchecked Sendable {
         }
     }
 
+    // MARK: - Pictures stored once
+
+    /// A save whose cover picture is also its first gallery picture: the same picture written twice.
+    /// Pictures saved on the device are data: URLs of ~35 KB, so this doubled the library on disk and in
+    /// iCloud. The shared code now writes the gallery copy out and notes where it goes back in `coverAt`
+    /// (storage.js packImages, undone on every read by unpackImages); this is the same step in SQL, for
+    /// saves written before that and for saves that arrive from a device that still writes both.
+    static let pictureStoredTwice = """
+        COALESCE(json_extract(body, '$.image'), '') != '' AND json_extract(body, '$.images[0]') = json_extract(body, '$.image')
+        """
+    static let picturesPackedKey = "keepsake_ios_pictures_packed"
+
+    /// Takes the second copy of the cover picture out of one save, if it has one. Not a change to the
+    /// save (it reads back the same), so nothing is marked for iCloud.
+    func packPictures(_ db: Database, key: String) throws {
+        try db.execute(sql: """
+            UPDATE item SET body = json_set(json_remove(body, '$.images[0]'), '$.coverAt', 0)
+            WHERE key = ? AND \(Self.pictureStoredTwice)
+            """, arguments: [key])
+    }
+
+    /// Once per device: takes the second copy of the cover picture out of every save that has one, a few
+    /// hundred saves at a time so nothing else waits long, then hands the freed space back to the phone.
+    /// Returns how many saves it changed. Stopped part-way, it carries on at the next launch.
+    @discardableResult
+    public func packStoredPictures(chunk: Int = 200) throws -> Int {
+        guard try settings([Self.picturesPackedKey]).isEmpty else { return 0 }
+        let keys = try pool.read { db in try String.fetchAll(db, sql: "SELECT key FROM item WHERE \(Self.pictureStoredTwice)") }
+        var at = 0
+        while at < keys.count {
+            let slice = keys[at..<min(at + max(1, chunk), keys.count)]
+            try pool.write { db in for key in slice { try packPictures(db, key: key) } }
+            at += slice.count
+        }
+        try setSettings([Self.picturesPackedKey: true])
+        // The file keeps its size until it is rebuilt. Skipped (for good) if another reader is in the way:
+        // the freed pages are then reused by new saves instead.
+        if !keys.isEmpty {
+            try? pool.vacuum()
+            _ = try? pool.checkpoint(.truncate)
+        }
+        return keys.count
+    }
+
     public func remove(_ store: String, keys: [String]) throws {
         let s = try spec(store)
         try pool.write { db in

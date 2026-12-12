@@ -11,6 +11,8 @@
 //
 // State in chrome.storage.local `keepsake_sync`: { on (null until decided), cursor, aiRev, status, at, message }.
 
+import { packImages, unpackImages } from './storage.js';
+
 export const SYNC_KEY = 'keepsake_sync';
 const BATCH_BYTES = 4 * 1024 * 1024;
 
@@ -74,7 +76,9 @@ export function createSyncBridge({ db, store, local, send }) {
     const changes = [];
     for (const p of pending) {
       const body = await db.get(p.store, p.key);
-      changes.push({ store: p.store, key: p.key, rev: p.rev, body: body === undefined ? null : body });
+      // Saves cross to the Mac app (and on to iCloud) with their cover picture once, as the iPhone stores
+      // them (storage.js packImages); they are kept whole here.
+      changes.push({ store: p.store, key: p.key, rev: p.rev, body: body === undefined ? null : p.store === 'items' ? packImages(body) : body });
     }
     if (st.aiRev) {
       const ai = ((await store.getSettings()) || {}).ai || {};
@@ -95,7 +99,7 @@ export function createSyncBridge({ db, store, local, send }) {
   async function pull(cursor) {
     for (;;) {
       const res = await ask({ type: 'pull', cursor });
-      const all = res.changes || [];
+      const all = (res.changes || []).map((c) => (c.store === 'items' && c.body ? { ...c, body: unpackImages(c.body) } : c));
       const ai = all.find((c) => c.store === 'kv' && c.key === 'aiSettings');
       // Edited here meanwhile (syncApply skips those): the Mac app keeps the iCloud version as unseen, so
       // this edit is merged with it when it's pushed (not written over it), and the merge comes back on
