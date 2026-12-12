@@ -43,6 +43,10 @@ export function filingSource(item) {
   return [item.title, item.originalTitle].filter((t) => !standIn(t)).concat([ig.caption, item.description, (ig.hashtags || []).map((h) => `#${h}`).join(' '), item.note]).filter(Boolean).join('\n');
 }
 
+// Whether the AI files new saves on its own (settings.ai.autoFile, off by default): off, the sorter's
+// pick stands and the AI picks a collection only when you ask (Fix with AI, Check with AI).
+export const autoFiles = (settings) => settings?.ai?.autoFile === true;
+
 const filedByYou = (item) => item.categorizationSource === 'manual' || (item.userFields || []).includes('collectionId');
 
 // What a filing answer changes (pure). `collections`: the library's collections now (one deleted while

@@ -11,7 +11,7 @@ import { lookupPlace, lookupAddressAt, lookupFilm, lookupBook, fillMissing } fro
 import { FILLED_KINDS } from './capture.js';
 import { cleanupWithAI, identifyForKind, keyFor, aiAvailable, prefersKey } from '../ai/provider.js';
 import { understandItem } from './understand.js';
-import { fileSave } from './filing.js';
+import { fileSave, autoFiles } from './filing.js';
 import { resolvePlaceSave } from './placeResolve.js';
 
 // What a Lifestyle save is still missing, for Check with AI to read it again.
@@ -123,7 +123,8 @@ export async function fillSave(store, id, { review = false, verify = false, forc
 
 // Runs once per pending item. Your provider first works out what the save is (src/shared/understand.js):
 // a recipe, workout or place leaves for its Lifestyle view with its details. Anything else gets the
-// shopping tidy: a cleaner title and a collection. Re-reads the item first, so anything the person did
+// shopping tidy: a cleaner title, and a collection only with AI files new saves on (filing.js
+// autoFiles; off, the sorter's pick stands). Re-reads the item first, so anything the person did
 // in the meantime wins: a hand-edited title is kept, and a save they filed or moved is never re-filed.
 // Every change goes to the AI change log with Undo. If the provider fails, the save simply stays as it
 // was. Returns the save's kind afterwards, so the caller can fill in a Lifestyle save.
@@ -152,7 +153,13 @@ export async function tidySave(store, id, deps = {}) {
   }
   // A post or link (not something to buy): which of your collections it's about, with the words of the save
   // that show it, checked before it moves (filing.js). Products keep the shopper's tidy below.
+  // With AI files new saves off (the default), the sorter's pick stands: nothing here moves the save.
+  const files = autoFiles(settings);
   if (kindOf(read) !== 'product') {
+    if (!files) {
+      await store.updateItem(id, { captureState: 'complete', captureError: '' }, { by: 'machine' });
+      return { kind: kindOf(read) };
+    }
     try {
       // The device's model only files what's waiting in Review; your provider may also move a first guess.
       await fileSave(store, id, { runId: `save-${id}`, deviceOnly, scope: deviceOnly ? 'review' : 'all' });
@@ -183,7 +190,7 @@ export async function tidySave(store, id, deps = {}) {
     changes.push({ field: 'title', from: current.title, to: ai.title });
   }
   const filedByUser = userFields.has('collectionId') || current.categorizationSource === 'manual';
-  if (ai && ai.collectionId && ai.collectionId !== current.collectionId && ai.confidence >= threshold && !filedByUser) {
+  if (files && ai && ai.collectionId && ai.collectionId !== current.collectionId && ai.confidence >= threshold && !filedByUser) {
     for (const f of ['collectionId', 'needsReview', 'categorizationSource', 'categorizationReason', 'confidence', 'previousCollections']) before[f] = current[f] === undefined ? null : current[f];
     Object.assign(patch, {
       collectionId: ai.collectionId, needsReview: false, categorizationSource: 'ai', confidence: ai.confidence,

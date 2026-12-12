@@ -457,7 +457,7 @@
       // Marked first, so a save that stops the run (or the app) isn't tried again and again.
       for (const i of todo) tried.add(i.id);
       await store.backend.set({ keepsake_ios_device_read: [...tried].slice(-20000) });
-      const report = await views.fixWithAI(todo.map((i) => i.id), { deviceOnly: true });
+      const report = await views.fixWithAI(todo.map((i) => i.id), { deviceOnly: true, auto: true });
       return report.changed || 0;
     },
     // Run AI on imported saves, one save (fill.js readImported): your provider reads it, then its fill-in
@@ -553,9 +553,11 @@
     // (an Instagram post's caption) and current collection go to your provider in batches; a confident
     // answer files a save from Review and confirms a price. Every change is logged with Undo. Hand-edited
     // fields stay.
-    // deviceOnly: readOnDevice's own run, which never uses your key.
-    async fixWithAI(ids, { deviceOnly = false } = {}) {
+    // deviceOnly: readOnDevice's own run, which never uses your key. auto: that run is the sweep on each
+    // open, not your tap, so it picks collections only with AI files new saves on (filing.js autoFiles).
+    async fixWithAI(ids, { deviceOnly = false, auto = false } = {}) {
       const settings = await store.getSettings();
+      const files = !auto || K.filing.autoFiles(settings);
       const key = K.provider.keyFor(settings, await store.getSecret('aiApiKey'), { deviceOnly });
       if (!K.provider.aiAvailable(settings, key)) throw new Error('Turn on Apple Intelligence, or Optional AI with your key, first.');
       const prefs = await store.getPrefs();
@@ -583,6 +585,7 @@
           // A post or link: which of your collections it's about, with the words of the save that show it,
           // checked before it moves (shared/filing.js). Not sure: it waits in Review with the reason.
           if (r && r.changed) changed.add(it.id);
+          if (!files) { report.checked++; continue; }
           let f = null;
           try {
             f = await K.filing.fileSave(store, it.id, { runId, deviceOnly, scope: deviceOnly ? 'review' : 'all', items: async () => listItems() });
@@ -626,7 +629,7 @@
           report.checked++;
           const item = (await store.getItem(batch[n].id)) || batch[n];
           // Review only, and a title the read above just chose stays (shared/aiFix.js, as Chrome's Review run).
-          const plan = K.aiFix.planFixes(item, ai, { scope: 'review', threshold, keepTitle: changed.has(item.id) });
+          const plan = K.aiFix.planFixes(item, files ? ai : { ...ai, collectionId: null }, { scope: 'review', threshold, keepTitle: changed.has(item.id) });
           if (!plan.changes.length) continue;
           const moved = plan.changes.find((c) => c.field === 'collection');
           if (moved) report.filed.push({ id: item.id, collection: moved.to || '' });
