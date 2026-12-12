@@ -445,12 +445,21 @@ function taughtElsewhere(matched, candidateId, learned) {
   return claimed(stems.join(' ')) || (stems.length > 1 && stems.every(claimed));
 }
 
+// Whether a learned table has any words, remembered per table once it has some (an empty one is quick
+// to check, and a test may fill it in place).
+const nonEmpty = new WeakSet();
+function hasAnyKey(o) {
+  if (nonEmpty.has(o)) return true;
+  for (const k in o) if (Object.prototype.hasOwnProperty.call(o, k)) { nonEmpty.add(o); return true; }
+  return false;
+}
+
 function collectMatches(candidate, candidateIndex, fields, prefs, recent = new Map()) {
   const matches = [];
   // What a learned word is worth here: its weight, more while your latest move of a save with that word
   // is fresh and came here, less while it's fresh and was moved out of here (recentLessons).
   const learnedHere = (g) => {
-    const w = learnedWeight((prefs?.learnedKeywords || {})[g], candidate.id);
+    const w = LAB.nb ? nbWeight(prefs?.learnedKeywords || {}, (prefs?.learnedKeywords || {})[g], candidate.id) : learnedWeight((prefs?.learnedKeywords || {})[g], candidate.id);
     const last = recent.get(g);
     if (!last || !(w > 0)) return w;
     if (last.to === candidate.id) return w + RECENT_WEIGHT * last.fresh;
@@ -458,7 +467,8 @@ function collectMatches(candidate, candidateIndex, fields, prefs, recent = new M
     return last.from === candidate.id ? w * (1 - last.fresh) : w;
   };
   const learnedWords = prefs?.learnedKeywords || {};
-  const hasLearned = Object.keys(learnedWords).length > 0;
+  // Counted once per table, not once per candidate: a library's table holds thousands of words.
+  const hasLearned = hasAnyKey(learnedWords);
   const add = (field, keyword, matched, weight, kind) => {
     // Built-in words give way to what you've taught it; your own keywords never do.
     if (hasLearned && BUILT_IN_KINDS.has(kind) && taughtElsewhere(matched, candidate.id, learnedWords)) return;
@@ -496,8 +506,8 @@ function collectMatches(candidate, candidateIndex, fields, prefs, recent = new M
       }
     }
     // Learned keyword → collection weights (from the user's corrections)
-    const learned = prefs?.learnedKeywords || {};
-    if (candidate.id && Object.keys(learned).length) {
+    const learned = learnedWords;
+    if (candidate.id && hasLearned) {
       const stems = tokenize(text).map(stem);
       const grams = new Set(stems);
       for (let i = 0; i < stems.length - 1; i++) grams.add(`${stems[i]} ${stems[i + 1]}`);
@@ -585,12 +595,15 @@ export function classify(product, context = {}) {
   // The different phrases of a collection's topic that matched ("Claude Code", "AI agent" for AI).
   const topicHits = candidates.map(() => new Set());
   const seen = new Set();
+  const learnedHit = candidates.map(() => false);
   const tally = (m) => {
     const key = `${m.candidateIndex}|${m.field}|${m.keyword}`;
     if (seen.has(key)) return;
     seen.add(key);
     const fw = FIELD_WEIGHTS[m.field] || 1;
-    scores[m.candidateIndex] += fw * m.weight;
+    // LAB.nbFull: learned words are scored together below (nbPosterior), not one by one.
+    if (m.kind === 'learned') learnedHit[m.candidateIndex] = true;
+    if (!(LAB.nbFull && m.kind === 'learned')) scores[m.candidateIndex] += fw * m.weight;
     if (m.kind === 'user') userScores[m.candidateIndex] += fw * m.weight;
     if (m.kind === 'topic') topicHits[m.candidateIndex].add(m.keyword);
     if (IDENTITY_FIELDS.has(m.field) || IDENTITY_KINDS.has(m.kind)) identified[m.candidateIndex] = true;
@@ -603,6 +616,11 @@ export function classify(product, context = {}) {
   // Store tags are often merchandising ("Holiday Gift Guide", "Bundle"), so they
   // only back up a category the product is already identified with.
   for (const m of all) if (m.field === 'tags' && identified[m.candidateIndex]) tally(m);
+  if (LAB.nbFull && learnedHit.some(Boolean)) {
+    const post = nbPosterior(fields, prefs, candidates, recent);
+    const K = LAB.nbK ?? 10;
+    candidates.forEach((c, i) => { if (learnedHit[i] && post[i] > 0) scores[i] += K * post[i]; });
+  }
 
   // 3. Retailer preferences learned from past behaviour.
   const host = product?.host || product?.retailerHost || '';
@@ -631,6 +649,16 @@ export function classify(product, context = {}) {
   const keyedReal = ranked.findIndex((r) => r.userScore > 0 && !r.cand.virtual);
   if (keyedReal > 0 && ranked[0].cand.virtual) ranked.unshift(...ranked.splice(keyedReal, 1));
 
+  // LAB.nbRank / nbVeto / nbBoost: a second opinion from the learned words read together (nbPosterior).
+  const nbPost = (LAB.nbRank || LAB.nbVeto || LAB.nbBoost) && ranked.length && learnedHit.some(Boolean) ? nbPosterior(fields, prefs, candidates, recent) : null;
+  const nbOf = (r) => (nbPost ? nbPost[candidates.indexOf(r.cand)] || 0 : 0);
+  const nbBlend = (list) => {
+    if (!nbPost || !list.length) return list;
+    const lam = LAB.nbLambda ?? 1;
+    const s0 = Math.max(...list.map((r) => r.score));
+    return list.map((r) => ({ r, k: r.score / s0 + lam * nbOf(r) })).sort((a, b) => b.k - a.k).map((x) => x.r);
+  };
+  if (LAB.nbRank === 'all' && nbPost) ranked.splice(0, ranked.length, ...nbBlend(ranked));
   const alternatives = ranked.slice(0, 4).map((r) => ({
     collectionId: r.cand.id, collectionName: r.cand.name, taxonomyKey: r.cand.taxonomyKey, score: Math.round(r.score * 10) / 10, isNew: r.cand.virtual,
   }));
@@ -689,7 +717,20 @@ export function classify(product, context = {}) {
     // An account you always file in one place is as good as your own keyword, when nothing else argues.
     else if (account && confidence >= threshold) confidence = Math.max(confidence, AUTO_FILE_CONFIDENCE);
   }
+  if (nbPost && top.cand.id && top.userScore === 0) {
+    const p = nbOf(top);
+    if (LAB.nbVeto && p < LAB.nbVeto) confidence = Math.min(confidence, threshold - 0.05);
+    else if (LAB.nbBoost && p >= LAB.nbBoost && confidence >= threshold) confidence = Math.max(confidence, AUTO_FILE_CONFIDENCE);
+  }
   const reason = describeWhy(top.why);
+  if (confidence < threshold && LAB.nbRank === 'tiles' && nbPost) {
+    const tiles = nbBlend(ranked).slice(0, 4).map((r) => alternatives.find((x) => x.collectionId === r.cand.id && x.collectionName === r.cand.name) || { collectionId: r.cand.id, collectionName: r.cand.name, taxonomyKey: r.cand.taxonomyKey, score: Math.round(r.score * 10) / 10, isNew: r.cand.virtual });
+    return finish({
+      collectionId: null, collectionName: 'Review', taxonomyKey: null,
+      confidence, reason: `Low confidence (${Math.round(confidence * 100)}%) for “${tiles[0].collectionName}”: ${reason}`,
+      isNew: false, isInbox: true, alternatives: tiles, suggested: tiles[0] || null,
+    });
+  }
   if (confidence < threshold) {
     return finish({
       collectionId: null, collectionName: 'Review', taxonomyKey: null,
@@ -742,6 +783,145 @@ function learnedWeight(entry, collectionId) {
   if (!(w > 0)) return 0;
   const total = Object.values(entry).reduce((sum, v) => sum + (v > 0 ? v : 0), 0);
   return Math.min(MAX_LEARNED_WEIGHT, w) * (w / total);
+}
+
+// --- lab: probabilistic pulls for learned words (LAB.nb) ------------------------------------------
+// What the whole table of learned words says, counted once per table (a lesson copies the table, so a
+// new table means new counts): each collection's learned mass (its share of everything you've filed),
+// how many words there are, and how many collections each word points to.
+const nbStatsCache = new WeakMap();
+function nbStats(learned) {
+  const hit = nbStatsCache.get(learned);
+  if (hit) return hit;
+  const mass = Object.create(null);
+  let total = 0;
+  let V = 0;
+  for (const term in learned) {
+    const e = learned[term];
+    V++;
+    for (const id in e) {
+      const w = e[id];
+      if (!(w > 0)) continue;
+      mass[id] = (mass[id] || 0) + w;
+      total += w;
+    }
+  }
+  const C = Object.keys(mass).length;
+  const stats = { mass, total, V, C };
+  nbStatsCache.set(learned, stats);
+  return stats;
+}
+
+// A learned word's pull toward a collection, from how much more often it turns up in what you filed
+// there than in everything else (a smoothed log-likelihood ratio, as multinomial naive Bayes scores a
+// word), mapped onto the old scale (0..6) so built-in words keep their weight beside it.
+//   nbMode 'llr'  : pull = nbScale * ln(P(t|c) / P(t|not c)), smoothed by nbAlpha lesson units
+//   nbMode 'idf'  : old pull times an IDF factor, ln(1 + C/df) / ln(1 + C), df = collections it points to
+//   nbMode 'mass' : old pull, but the share each collection holds is measured relative to its size
+//                   (P(c|t) with an even prior), so a big collection doesn't own every everyday word
+//   nbMode 'post' : old weight times P(c|t) under the smoothed model (base rates as priors)
+function nbWeight(learned, entry, collectionId) {
+  const w = entry && entry[collectionId];
+  if (!(w > 0)) return 0;
+  const st = nbStats(learned);
+  const mode = LAB.nbMode || 'llr';
+  let tot = 0;
+  let df = 0;
+  for (const id in entry) if (entry[id] > 0) { tot += entry[id]; df++; }
+  if (mode === 'idf') {
+    const idf = st.C > 1 ? Math.log(1 + st.C / df) / Math.log(1 + st.C) : 1;
+    return Math.min(MAX_LEARNED_WEIGHT, w) * (w / tot) * idf ** (LAB.nbIdfPow ?? 1);
+  }
+  const a = LAB.nbAlpha ?? 0.5;
+  const mc = st.mass[collectionId] || 0;
+  if (mode === 'mass') {
+    let norm = 0;
+    for (const id in entry) if (entry[id] > 0) norm += entry[id] / ((st.mass[id] || 0) + a * st.V);
+    const share = (w / (mc + a * st.V)) / norm;
+    return Math.min(MAX_LEARNED_WEIGHT, w) * share;
+  }
+  const pc = (w + a) / (mc + a * st.V);
+  const po = (tot - w + a) / (st.total - mc + a * st.V);
+  if (mode === 'post') {
+    // P(c|t) with each collection's mass as its prior: the share, smoothed toward unseen collections.
+    const prior = mc / st.total;
+    const post = (pc * prior) / (pc * prior + po * (1 - prior));
+    return Math.min(MAX_LEARNED_WEIGHT, w) * post;
+  }
+  if (mode === 'info') {
+    // P(c|t) smoothed toward the base rates by nbBeta lessons, times how much the word tells at all (the
+    // KL divergence of P(.|t) from the base rates, in nats): an everyday word spread like your library
+    // tells nothing; one seen once is mostly the prior until it's seen again.
+    const b = LAB.nbBeta ?? 2;
+    let info = 0;
+    let post = 0;
+    for (const id in st.mass) {
+      const pi = st.mass[id] / st.total;
+      const q = ((entry[id] > 0 ? entry[id] : 0) + b * pi) / (tot + b);
+      if (id === collectionId) post = q;
+      if (q > 0) info += q * Math.log(q / pi);
+    }
+    return Math.max(0, Math.min(MAX_LEARNED_WEIGHT, (LAB.nbScale ?? 4) * post * info));
+  }
+  const llr = Math.log(pc / po);
+  if (mode === 'llrshare') return Math.max(0, Math.min(MAX_LEARNED_WEIGHT, (LAB.nbScale ?? 2) * llr) * (w / tot));
+  // Evidence from one quiet lesson is still one lesson: nbShrink holds a word back until it has been
+  // seen a few times (w / (w + k)), as a Bayesian would with a prior on the ratio itself.
+  const k = LAB.nbShrink ?? 0;
+  const conf = k > 0 ? Math.min(MAX_LEARNED_WEIGHT, w) / (Math.min(MAX_LEARNED_WEIGHT, w) + k) : 1;
+  return Math.max(0, Math.min(MAX_LEARNED_WEIGHT, (LAB.nbScale ?? 2) * llr * conf));
+}
+
+// LAB.nbFull: what everything the save shares with what you've filed says, at once, as multinomial naive
+// Bayes does: for each of your collections, the log of how much likelier the save's learned words are
+// among that collection's saves than among all of them (each word counted at its field's weight,
+// smoothed by nbAlpha), plus the collection's base rate (its share of all you've filed), turned into
+// probabilities across your collections. A caption repeats itself, so the sum is cooled: divided by the
+// words' total weight over nbTempK, as if it held nbTempK independent words. Your latest moves count as
+// they do word by word (recentLessons).
+function nbPosterior(fields, prefs, candidates, recent) {
+  const learned = prefs?.learnedKeywords || {};
+  const st = nbStats(learned);
+  const grams = new Map();
+  for (const [field, text] of Object.entries(fields)) {
+    if (!text || field === 'retailer') continue;
+    const fw = FIELD_WEIGHTS[field] || 1;
+    const put = (g) => { if (learned[g] && !(grams.get(g) >= fw)) grams.set(g, fw); };
+    if (field === 'creator') { put(text); continue; }
+    const stems = tokenize(text).map(stem);
+    for (let i = 0; i < stems.length; i++) {
+      if (learnable(stems[i])) put(stems[i]);
+      if (i < stems.length - 1) { const bi = `${stems[i]} ${stems[i + 1]}`; if (learnable(bi)) put(bi); }
+    }
+  }
+  const out = candidates.map(() => 0);
+  if (!grams.size || !(st.total > 0)) return out;
+  const a = LAB.nbAlpha ?? 0.5;
+  const aV = a * st.V;
+  let weight = 0;
+  for (const fw of grams.values()) weight += fw;
+  const T = Math.max(1, weight / (LAB.nbTempK ?? 3));
+  const logit = candidates.map((c) => {
+    if (!c.id || !(st.mass[c.id] > 0)) return null;
+    const mc = st.mass[c.id];
+    let L = (LAB.nbPriorW ?? 1) * Math.log((mc + 1) / (st.total + st.C));
+    for (const [g, fw] of grams) {
+      const e = learned[g];
+      let w = e[c.id] > 0 ? e[c.id] : 0;
+      const last = recent.get(g);
+      if (last && w > 0) w = last.to === c.id ? w + RECENT_WEIGHT * last.fresh : last.from === c.id ? w * (1 - last.fresh) : w;
+      else if (last && last.to === c.id) w += RECENT_WEIGHT * last.fresh;
+      let tot = 0;
+      for (const id in e) if (e[id] > 0) tot += e[id];
+      L += fw * Math.log(((w + a) / (mc + aV)) / ((tot + a) / (st.total + aV)));
+    }
+    return L / T;
+  });
+  const top = Math.max(...logit.filter((x) => x !== null));
+  let z = 0;
+  const ex = logit.map((x) => (x === null ? 0 : Math.exp(x - top)));
+  for (const x of ex) z += x;
+  return ex.map((x) => x / z);
 }
 
 // Your latest moves count for more than old habits. A save "like one you just moved" shares at least two
