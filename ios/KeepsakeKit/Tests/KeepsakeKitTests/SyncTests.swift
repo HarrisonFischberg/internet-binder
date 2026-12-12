@@ -184,7 +184,8 @@ struct SyncTests {
         let id = try #require(SyncID(store: "items", key: "s1"))
         let stored = try SyncJSON.text(["id": "s1", "image": pic, "images": [pic, "https://example.com/b.jpg"], "updatedAt": "x"])
         let rec = try SyncRecord(id: id, stored: stored)
-        #expect(rec.pictures == [pic, pic])
+        // The cover is the first gallery picture too: it travels once, and both places get it back.
+        #expect(rec.pictures == [pic])
         #expect(!rec.body.contains("data:"))
         #expect(try SyncJSON.object(try rec.stored()) as NSDictionary == (try SyncJSON.object(stored)) as NSDictionary)
         #expect(try SyncJSON.hashedPictures(stored, store: "items").contains("ks-sha256:"))
