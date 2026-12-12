@@ -326,8 +326,9 @@ export function wishStampToUndo(item) {
 
 // Makes those saves plain posts again, once. They stay in their collections and stay off the Wish List;
 // each change is in the change log, where Undo puts the product card back. Returns how many changed.
-export async function undoWishStamps(store) {
-  const items = (await store.getItems()).filter(wishStampToUndo);
+// `listed`: the library's saves if the caller already holds them (iOS reads them without their pictures).
+export async function undoWishStamps(store, listed = null) {
+  const items = (listed || (await store.getItems())).filter(wishStampToUndo);
   let done = 0;
   const at = new Date().toISOString();
   for (const item of items) {

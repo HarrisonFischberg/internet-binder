@@ -315,7 +315,14 @@ public final class RecordDatabase: @unchecked Sendable {
 
     public func settings(_ keys: [String]?) throws -> [String: Any] {
         var out: [String: Any] = [:]
-        let rows = try pool.read { db in try Row.fetchAll(db, sql: "SELECT key, value FROM setting") }
+        // Only the rows asked for: the table also holds long lists (which saves were read, filled in or
+        // looked up), and every read of one setting used to fetch and decode all of them.
+        let rows = try pool.read { db -> [Row] in
+            guard let keys else { return try Row.fetchAll(db, sql: "SELECT key, value FROM setting") }
+            guard !keys.isEmpty else { return [] }
+            let marks = Array(repeating: "?", count: keys.count).joined(separator: ", ")
+            return try Row.fetchAll(db, sql: "SELECT key, value FROM setting WHERE key IN (\(marks))", arguments: StatementArguments(keys))
+        }
         for row in rows {
             let k: String = row["key"]
             if let keys, !keys.contains(k) { continue }

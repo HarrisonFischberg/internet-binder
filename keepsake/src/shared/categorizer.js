@@ -125,10 +125,46 @@ function keywordRegex(keyword) {
   return re;
 }
 
+// The letters a text must hold for a keyword to match it at all: the keyword's first word (less the
+// final y of a lone word, which also matches "ies"). '' when that can't be said from plain letters.
+// Sorting one save tries some two thousand built-in words against each of its fields; nearly all of them
+// are not in the text, and finding that out with `includes` costs a small fraction of running (and, the
+// first time, building) each word's pattern. Share Sheet saves start a new process, so every pattern
+// was built again for every save.
+const ASCII = /^[\x00-\x7f]*$/;
+const needleCache = new Map();
+function keywordNeedle(keyword) {
+  let needle = needleCache.get(keyword);
+  if (needle !== undefined) return needle;
+  const prefix = keyword.endsWith('*');
+  const words = normalizeText(prefix ? keyword.slice(0, -1) : keyword).split(/\s+/);
+  needle = words[0] || '';
+  if (!prefix && words.length === 1 && /[^aeiou]y$/.test(needle)) needle = needle.slice(0, -1);
+  // Outside ASCII, letters can match without being equal ("ſ" and "s"), so the pattern decides.
+  if (!ASCII.test(needle)) needle = '';
+  needleCache.set(keyword, needle);
+  return needle;
+}
+// The text last looked at, lower-cased, or null when it holds more than ASCII (the pattern decides then).
+let lastText = null;
+let lastLower = null;
+function plainLower(text) {
+  if (text !== lastText) {
+    lastText = text;
+    lastLower = ASCII.test(text) ? text.toLowerCase() : null;
+  }
+  return lastLower;
+}
+
 // Matches a keyword (phrase, optional trailing * prefix wildcard) in text.
 // Returns the matched text or null.
 export function matchKeyword(keyword, text) {
   if (!keyword || !text) return null;
+  const needle = keywordNeedle(keyword);
+  if (needle) {
+    const lower = plainLower(text);
+    if (lower !== null && !lower.includes(needle)) return null;
+  }
   const m = keywordRegex(keyword).exec(text);
   return m ? m[0] : null;
 }
