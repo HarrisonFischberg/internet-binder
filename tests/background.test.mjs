@@ -476,9 +476,9 @@ test('context menu save: the toast\'s Undo in the page removes that save', async
 });
 
 // --- Optional AI after the save (fixes audit A1, A2) ----------------------------------------------
-async function aiOn() {
+async function aiOn(more = {}) {
   const st = F.local.keepsake_settings;
-  F.local.keepsake_settings = { ...st, ai: { ...st.ai, on: true, provider: 'anthropic', model: 'm' } };
+  F.local.keepsake_settings = { ...st, ai: { ...st.ai, on: true, provider: 'anthropic', model: 'm', ...more } };
   F.local.keepsake_secrets = { aiApiKey: 'sk-test' };
 }
 const aiReply = (obj, delay = 0) => async () => {
@@ -522,8 +522,23 @@ test('AI on, provider down: the save stays with the local result and is marked c
   assert.match(it.captureError, /AI tidy skipped: Failed to fetch/);
 });
 
-test('an AI-tidied title keeps the captured title and is logged with undo data (fixes A2)', async () => {
+test('sorter only (the default): the AI tidies the title but the sorter\u2019s collection stays', async () => {
   await aiOn();
+  const kitchen = await S.ensureCollectionForTaxonomy('kitchen');
+  globalThis.fetch = aiReply({ items: [{ ref: 'new', title: 'Ultralight 2P tent', collection: kitchen.name, confidence: 0.9 }] });
+  const res = await F.send({ type: MSG.SAVE_ITEM, product: tent, instant: true }, popup);
+  await finish();
+  const it = (await items())[res.item.id];
+  assert.equal(it.title, 'Ultralight 2P tent');
+  assert.equal(it.collectionId, res.collection.id, 'the sorter\u2019s pick stands');
+  assert.equal(it.categorizationSource, 'local');
+  assert.equal(it.captureState, 'complete');
+  const [entry] = await S.getAiLog();
+  assert.deepEqual(entry.changes.map((c) => c.field), ['title']);
+});
+
+test('an AI-tidied title keeps the captured title and is logged with undo data (fixes A2)', async () => {
+  await aiOn({ autoFile: true });
   const kitchen = await S.ensureCollectionForTaxonomy('kitchen');
   globalThis.fetch = aiReply({ items: [{ ref: 'new', title: 'Ultralight 2P tent', collection: kitchen.name, confidence: 0.9 }] });
   const res = await F.send({ type: MSG.SAVE_ITEM, product: tent, instant: true }, popup);

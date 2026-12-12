@@ -2,8 +2,9 @@
 // isn't yours, reasons that aren't in the save, or "not sure" never file anything; what you filed stays.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { verifiedEvidence, planFiling, fileSave } from '../keepsake/src/shared/filing.js';
-import { createStore, memoryBackend, memoryRecordBackend } from '../keepsake/src/shared/storage.js';
+import { verifiedEvidence, planFiling, fileSave, autoFiles } from '../keepsake/src/shared/filing.js';
+import { tidySave, readImported } from '../keepsake/src/shared/fill.js';
+import { createStore, memoryBackend, memoryRecordBackend, DEFAULT_SETTINGS } from '../keepsake/src/shared/storage.js';
 import { setLocalModel } from '../keepsake/src/ai/provider.js';
 
 const cols = [{ id: 'ai', name: 'AI' }, { id: 'int', name: 'Interesting' }, { id: 'fun', name: 'Funny' }];
@@ -114,4 +115,58 @@ test('Apple Intelligence on its own files only where the sorter agrees', async (
   assert.match(disagree.saved.categorizationReason, /Apple Intelligence suggests Funny/);
   const asked = await run('Funny', { deviceOnly: false });
   assert.equal(asked.saved.collectionId, asked.fun.id, 'Fix with AI you ask for is not held back');
+});
+
+// AI files new saves (settings.ai.autoFile) is off by default: after a save the sorter's pick stands and
+// the device model isn't even asked for a collection. Turned on, the save is filed as before.
+test('a new save: the AI files it only with AI files new saves on', async () => {
+  const run = async (autoFile) => {
+    const store = createStore(memoryBackend(), memoryRecordBackend());
+    await store.init();
+    for (const c of await store.getCollections()) await store.deleteCollection(c.id);
+    const made = async (name) => { const c = await store.createCollection({ name }); return { id: c?.collection?.id || c?.id || c }; };
+    const ai = await made('AI');
+    await made('Funny');
+    const item = await store.addItem({ type: 'instagram', kind: 'link', title: 'Claude Code prompts for AI agents', url: 'https://www.instagram.com/p/dev2/', instagram: { caption: 'Claude Code prompts for AI agents' }, collectionId: null, needsReview: true, captureState: 'pending' });
+    let filingAsked = 0;
+    setLocalModel({ ready: () => true, respond: async ({ userText }) => {
+      if (!String(userText).includes('Collections: ')) return JSON.stringify({ kind: 'link', confidence: 0.9, title: 'Claude Code prompts for AI agents', details: {}, drafted: [] });
+      filingAsked++;
+      const list = JSON.parse(userText.slice(userText.indexOf('Collections: ') + 13));
+      return JSON.stringify({ type: 'link', topic: 'x', collection: list.find((c) => c.name === 'AI').ref, evidence: ['Claude Code prompts'], needsReview: false });
+    } });
+    try {
+      await store.updateSettings({ ai: { on: true, provider: 'apple', ...(autoFile === undefined ? {} : { autoFile }) } });
+      await tidySave(store, item.id, { deviceOnly: true });
+      return { saved: await store.getItem(item.id), ai, filingAsked };
+    } finally { setLocalModel(null); }
+  };
+  assert.equal(DEFAULT_SETTINGS.ai.autoFile, false);
+  const off = await run(undefined);
+  assert.equal(off.filingAsked, 0, 'no collection asked for');
+  assert.equal(off.saved.collectionId, null);
+  assert.equal(off.saved.needsReview, true);
+  assert.equal(off.saved.captureState, 'complete');
+  assert.equal(off.saved.filing, undefined, 'no AI pick shown in Review');
+  const on = await run(true);
+  assert.equal(on.filingAsked, 1);
+  assert.equal(on.saved.collectionId, on.ai.id);
+  assert.equal(autoFiles({ ai: { autoFile: true } }), true);
+  // Run AI on imported saves is a run you start: it files with the switch off, as it always has.
+  const store = createStore(memoryBackend(), memoryRecordBackend());
+  await store.init();
+  for (const c of await store.getCollections()) await store.deleteCollection(c.id);
+  const ai = await store.createCollection({ name: 'AI' });
+  const aiId = ai?.collection?.id || ai?.id || ai;
+  const item = await store.addItem({ type: 'instagram', kind: 'link', title: 'Claude Code prompts for AI agents', url: 'https://www.instagram.com/p/dev3/', instagram: { caption: 'Claude Code prompts for AI agents' }, collectionId: null, needsReview: true, needsAi: true });
+  setLocalModel({ ready: () => true, respond: async ({ userText }) => {
+    if (!String(userText).includes('Collections: ')) return JSON.stringify({ kind: 'link', confidence: 0.9, title: 'Claude Code prompts for AI agents', details: {}, drafted: [] });
+    return JSON.stringify({ type: 'link', topic: 'x', collection: 'c1', evidence: ['Claude Code prompts'], needsReview: false });
+  } });
+  try {
+    await store.updateSettings({ ai: { on: true, provider: 'apple' } });
+    await readImported(store, item.id, { deviceOnly: true });
+    assert.equal((await store.getItem(item.id)).collectionId, aiId);
+  } finally { setLocalModel(null); }
+  assert.equal(autoFiles({ ai: {} }), false);
 });

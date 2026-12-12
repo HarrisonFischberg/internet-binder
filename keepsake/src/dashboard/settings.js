@@ -636,7 +636,7 @@ export function renderAI(ctx, view) {
       el('div', { class: 'prose' }, [
         el('p', {}, ['Internet Binder never needs the internet. Turning on Optional AI connects your own AI provider account, and then:']),
         el('ul', {}, [
-          el('li', {}, [el('strong', {}, ['Saves are instant: ']), 'every time you save, Internet Binder sends the item’s title, price, description, retailer and your collection names. The AI tidies the title and picks the collection, and the item is saved right away with no preview (“Saved to …”, with Undo and Move). If the AI isn’t confident, the item waits in Review.']),
+          el('li', {}, [el('strong', {}, ['Saves are instant: ']), 'every time you save, Internet Binder sends the item’s title, price, description, retailer and your collection names. The AI tidies the title, the sorter on this computer picks the collection (the AI picks it instead only with “AI files new saves” on), and the item is saved right away with no preview (“Saved to …”, with Undo and Move). If no collection fits well, the item waits in Review.']),
           el('li', {}, [el('strong', {}, ['Fix with AI: ']), 'when you start it (from Review or below), Internet Binder sends the same fields for each item being checked, plus the title, price and availability read from its live product page. Pages are fetched from this browser without your cookies.']),
           el('li', {}, [el('strong', {}, ['Products from posts: ']), 'for something to buy (often an Instagram or Facebook post), Internet Binder sends its title, caption, site and picture and asks your provider what the product really is, from the picture first. With OpenAI or Anthropic it searches the web for the product’s own page; Internet Binder reads that page’s product data (only on sites you let it read, without cookies) and puts its name, price and details on the card, with the AI’s summary alongside. Every change can be undone.']),
           el('li', {}, [el('strong', {}, ['Find products in Instagram saves: ']), 'for a post you select, Internet Binder sends the locally stored thumbnail (a small JPEG) plus the caption, creator name and the Saved-collection name, and shows back product guesses. It never invents purchase links, and results can be wrong.']),
@@ -717,7 +717,7 @@ export function renderAI(ctx, view) {
         }
         const confirmed = await UI.confirmDialog({
           title: 'Turn on Optional AI?',
-          message: `After each save, once it’s stored on this device, Internet Binder will send the item’s title, price, description, retailer and your collection names to ${cfg.baseUrl}. The AI then tidies the title and may move the save to a better collection, unless you already changed them; every change can be undone. “Fix with AI” and “Find products” also become available; they only send anything when you start them.`,
+          message: `After each save, once it’s stored on this device, Internet Binder will send the item’s title, price, description, retailer and your collection names to ${cfg.baseUrl}. The AI then tidies the title, unless you already changed it; the sorter on this device still picks the collection, and the AI moves a save only with “AI files new saves” on or when you run Check with AI. Every change can be undone. “Fix with AI” and “Find products” also become available; they only send anything when you start them.`,
           confirmLabel: 'Turn on',
         });
         if (!confirmed) return false;
@@ -738,6 +738,8 @@ export function renderAI(ctx, view) {
 
     box.append(UI.section('Optional AI', '', [
       UI.settingRow('Use AI', UI.switchInput({ checked: ai.on, onChange: async (v, input) => { if (!(await setAiOn(v))) input.checked = !v; }, label: 'Use AI' }), 'Instant saves, “Check with AI” and “Find products”, all using the provider above.'),
+      // Off by default: the sorter files each new save on this computer (filing.js autoFiles).
+      ...(ai.on ? [UI.settingRow('AI files new saves', UI.switchInput({ checked: !!ai.autoFile, onChange: async (v) => { await ctx.store.updateSettings({ ai: { autoFile: v } }); }, label: 'AI files new saves' }), 'Off: the sorter picks each new save’s collection right away, and the AI only tidies its title. On: the AI also picks a collection after each save. “Check with AI” files the saves you choose either way.')] : []),
     ]));
     // Checking saves happens where they are: Check with AI at the top of the Library, a collection or a
     // Lifestyle view, and Fix all with AI in Review.
