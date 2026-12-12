@@ -216,7 +216,8 @@ extension RecordDatabase {
         }
     }
 
-    /// The record as stored here; the AI settings come out of the settings as `{key, value}`.
+    /// The record as stored here; the AI settings come out of the settings as `{key, value}`. A save
+    /// comes out whole (`wholePictures`): what is sent, merged and compared is never the packed form.
     func localBody(_ db: Database, _ id: SyncID) throws -> String? {
         if id == SyncID.aiSettings {
             guard let text = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key = ?", arguments: [Self.settingsKey]),
@@ -224,7 +225,8 @@ extension RecordDatabase {
             return try SyncJSON.text(["key": id.key, "value": ai])
         }
         let s = try spec(id.store)
-        return try String.fetchOne(db, sql: "SELECT body FROM \"\(s.table)\" WHERE key = ?", arguments: [id.key])
+        let body = try String.fetchOne(db, sql: "SELECT body FROM \"\(s.table)\" WHERE key = ?", arguments: [id.key])
+        return id.store == "items" ? try body.map { try Self.wholePictures($0) } : body
     }
 
     /// Writes a record from iCloud without marking it pending.

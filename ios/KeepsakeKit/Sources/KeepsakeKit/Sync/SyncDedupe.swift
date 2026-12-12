@@ -113,7 +113,7 @@ extension RecordDatabase {
             """)
         var groups: [String: [[String: Any]]] = [:]
         for row in rows {
-            let item = try SyncJSON.object(row["body"] as String)
+            let item = Self.wholePictures(try SyncJSON.object(row["body"] as String))
             guard let key = item["urlKey"] as? String, item["id"] is String else { continue }
             groups[key, default: []].append(item)
         }
