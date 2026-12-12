@@ -161,7 +161,7 @@ function plainLower(text) {
 export function matchKeyword(keyword, text) {
   if (!keyword || !text) return null;
   const needle = keywordNeedle(keyword);
-  if (needle) {
+  if (needle && typeof text === 'string') {
     const lower = plainLower(text);
     if (lower !== null && !lower.includes(needle)) return null;
   }

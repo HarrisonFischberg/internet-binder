@@ -37,6 +37,9 @@ test('matchKeyword: the quick check never changes a match', () => {
     assert.equal(matchKeyword(k, text), want, `"${k}" in "${text}"`);
     if (want) matches++;
   }
+  // Anything that isn't a string is left to the pattern, as before.
+  assert.equal(matchKeyword('lamp', ['Lamp']), 'Lamp');
+  assert.equal(matchKeyword('lamp', 42), null);
   assert.ok(keywords.length > 1500 && matches > 40, `${keywords.length} keywords, ${matches} matches`);
 });
 
