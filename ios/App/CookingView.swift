@@ -51,6 +51,9 @@ struct CookingView: View {
                 TabView(selection: $step) {
                     ForEach(Array(steps.enumerated()), id: \.offset) { i, text in
                         ScrollView {
+                            Text(save.title).font(.subheadline.weight(.medium)).foregroundStyle(t.inkMuted)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 24).padding(.top, 22)
                             CookingStep(index: i, count: steps.count, text: text, plan: plan, extras: i == 0 ? plan.unmatched : [],
                                         checked: $checked)
                                 .padding(24)
@@ -216,6 +219,7 @@ private struct CookingStep: View {
         case .nocturne:
             VStack(alignment: .leading, spacing: 24) {
                 Text("Step \(index + 1)").font(.system(.title3, design: .rounded).weight(.bold)).foregroundStyle(t.accent).accessibilityHidden(true)
+                instruction(.system(.title, design: .rounded).weight(.bold))
                 if !groups.isEmpty || !current.carried.isEmpty {
                     VStack(spacing: 0) {
                         ForEach(Array(allRows.enumerated()), id: \.offset) { k, row in
@@ -226,7 +230,7 @@ private struct CookingStep: View {
                     .padding(.horizontal, 16).padding(.vertical, 4)
                     .ksSurface()
                 }
-                instruction(.title2.weight(.semibold))
+
             }
         case .paper:
             VStack(alignment: .leading, spacing: 20) {

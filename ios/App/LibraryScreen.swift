@@ -117,14 +117,14 @@ struct LibraryScreen: View {
     private func loadCollections() { collections = (try? model.library?.collections()) ?? [] }
 
     private var header: some View {
-        HStack(alignment: .firstTextBaseline) {
+        HStack(alignment: .center, spacing: 6) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Library").font(KSFont.display()).foregroundStyle(t.ink)
+                Text("Library").font(KSFont.display()).foregroundStyle(t.ink).lineLimit(1).minimumScaleFactor(0.7)
                     .accessibilityAddTraits(.isHeader)
                 Text(model.saves.count == 1 ? "1 save" : "\(model.saves.count.formatted()) saves")
                     .font(KSFont.note).foregroundStyle(t.inkMuted).monospacedDigit()
             }
-            Spacer()
+            Spacer(minLength: 0)
             if !model.saves.isEmpty && !selecting { SwipePlayButton(title: "Library", ids: model.saves.map(\.id)) }
             GlassEffectContainer(spacing: 10) {
                 HStack(spacing: 10) {
@@ -261,12 +261,18 @@ struct LibraryScreen: View {
     @ViewBuilder private var overview: some View {
         VStack(alignment: .leading, spacing: 30) {
             if filter == .all, model.reviewCount > 0 { reviewRow }
-            // In Home's order: drag the sections there, and the stacks within them here.
             ForEach(HomeSections.order(sectionOrder), id: \.self) { section in
                 if section == "collections", filter != .lifestyle {
                     let filed = model.index.collected.count
                     GroupSection(title: "Collections", detail: "\(count(collections.count, "collection")) · \(count(filed, "save"))") {
-                        CollectionTiles(collections: collections) { naming = true }
+                        if filter == .all && filed == 0 && !model.index.lifestyle.isEmpty {
+                            DisclosureGroup("Empty collections") {
+                                CollectionTiles(collections: collections) { naming = true }
+                            }
+                            .tint(t.accent).padding(14).ksSurface()
+                        } else {
+                            CollectionTiles(collections: collections) { naming = true }
+                        }
                     }
                 }
                 if section == "lifestyle", filter != .collections {

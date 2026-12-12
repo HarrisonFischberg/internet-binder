@@ -134,12 +134,33 @@ const FOOD_INTL = /(?:^|[^\p{L}])(?:cucharadas?|cucharaditas?|tazas?|cuillères?
 const NOT_FOOD = /\b(?:reps?|rounds?|sets?|seconds?|secs?|minutes?|mins?|kettlebells?|dumbbells?|barbells?|times|days?|weeks?)\b/i;
 
 // An "Ingredients" heading: the caption really is a recipe, whatever else it lists.
-export const hasIngredientHeading = (text) => String(text || '').split(/\n+/).some((l) => INGREDIENT_HEAD.test(l.trim()));
+export const hasIngredientHeading = (text) => String(text || '').split(/\n+/).some((l) => INGREDIENT_HEAD.test(l.split(/[:：]/, 1)[0].trim()));
+
+// Shares can collapse an entire section onto a single line. Split only before
+// another amount or a numbered instruction. Keep '1 apple, peeled' intact.
+function recipeLines(text) {
+  const lines = [];
+  const sections = String(text || '').replace(/\r/g, '')
+    .replace(/[ \t](?=(?:ingredients?|method|steps?|instructions?|directions?)\s*[:：])/gi, '\n');
+  for (const raw of sections.split(/\n+/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const colon = line.search(/[:：]/);
+    const heading = colon < 0 ? '' : line.slice(0, colon);
+    const body = line.slice(colon + 1).trim();
+    if (body && INGREDIENT_HEAD.test(heading)) {
+      lines.push(heading, ...body.split(/[,;•]\s+(?=\d|[½¼¾⅓⅔])/u));
+    } else if (body && STEP_HEAD.test(heading)) {
+      lines.push(heading, ...body.split(/\s+(?=\d{1,2}[.)]\s+\p{L})/u));
+    } else lines.push(line);
+  }
+  return lines;
+}
 
 // Ingredients and steps written into a caption or description ("Ingredients:" … "Method:" …).
 // Returns null unless it finds at least two ingredient lines, so ordinary captions are left alone.
 export function recipeFromText(text) {
-  const lines = String(text || '').replace(/\r/g, '').split(/\n+/).map((l) => l.trim()).filter(Boolean);
+  const lines = recipeLines(text);
   if (lines.length < 3) return null;
   const ingredients = [];
   const steps = [];
@@ -150,6 +171,8 @@ export function recipeFromText(text) {
     const line = raw.replace(/^[•\-–*·▪︎◦✔️✅]+\s*/u, '').replace(/^\d+[.)]\s+/, (m) => (mode === 'step' ? '' : m)).trim();
     // Instagram spacer lines (".", "…", "⬇️") hold no words or numbers.
     if (!line || /^#\w/.test(line) || !/[\p{L}\p{N}]/u.test(line)) continue;
+    // Authors often skip the Method heading after a complete shopping list.
+    if (mode === 'ing' && ingredients.length >= 2 && /^(?:add|whisk|mix|preheat|stir|bake|simmer|combine|blend|boil|pour|heat)\s+(?:the|all|in|until|together|for|at|your|a|an)\b/i.test(line)) mode = 'step';
     if (mode === 'ing') ingredients.push(clean(line, 200));
     else if (mode === 'step') steps.push(clean(line.replace(/^\d+[.)]\s*/, ''), 600));
   }
@@ -203,7 +226,7 @@ export function workoutSignals(text) {
   return seen.size;
 }
 // A first line that names a workout ("Simple Beginner's Abs Workout", "Leg day finisher") counts double.
-const WORKOUT_TITLE = /\b(?:work ?outs?|routine|hiit|pilates|yoga flow|leg day|arm day|push day|pull day|abs burner|mobility flow|stretch(?:es|ing)? routine|full[- ]body)\b/i;
+const WORKOUT_TITLE = /\b(?:work ?outs?|hiit|pilates|yoga flow|leg day|arm day|push day|pull day|abs burner|mobility flow|stretch(?:es|ing)? routine|full[- ]body)\b/i;
 export const isWorkoutPost = (text) => {
   const t = String(text || '');
   const first = t.split('\n')[0].replace(AROUND_WORKOUT, ' ');
@@ -337,7 +360,9 @@ function unflatten(text) {
 }
 
 export function workoutFromText(text, { source = 'caption' } = {}) {
-  const lines = unflatten(text).split(/\n+|\s+[|•]\s+/).map((l) => l.trim()).filter(Boolean);
+  // Split only before a fresh prescription, either “3×10 rows” or “rows 3×10”.
+  // Commas inside muscle notes such as “(shoulders, traps)” stay with the move.
+  const lines = unflatten(text).split(/\n+|\s+[|•]\s+|[,;][ \t]*(?=(?:\p{L}[\p{L} '-]{0,49} )?\d{1,2}[ \t]*[x×][ \t]*\d)/iu).map((l) => l.trim()).filter(Boolean);
   const exercises = [];
   let rounds = null;
   let restAll = null;
