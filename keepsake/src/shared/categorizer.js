@@ -526,7 +526,157 @@ export const instructionsIn = (text) => {
   return found.length ? found : [];
 };
 
-function fieldsOf(product) {
+// --- hashtags (lab: LAB.hashtagField, LAB.hashtagSegment, LAB.hashtagGeneric, LAB.hashtagLearn) -------
+// A hashtag is the creator's own label, written as one squashed word: #mealprepideas, #claudecode,
+// #dogsoftiktok. Split into its words ("meal prep ideas") it can match the built-in words and topics
+// ("meal prep", "Claude Code") and what you've taught the sorter, which a squashed word never does.
+const HASHTAG_RE = /#([\p{L}\p{N}_]{2,60})/gu;
+// Words that turn up inside hashtags, beside the everyday words and the built-in vocabulary.
+const HASHTAG_WORDS = ('life day days ideas idea tips tip hack hacks goals goal inspo inspiration motivation vibes vibe lover lovers addict ' +
+  'daily diy community aesthetic gram insta ig reel reels tok tiktok photo photos pic pics video videos of the and for my your at in on to with ' +
+  'time style lifestyle world club nation squad gang fam family official page weekly hour home made homemade easy quick simple healthy ' +
+  'recipe recipes food foodie eat eats eating travel trip art artist funny humor meme memes small big little new old good best real ' +
+  'fall autumn winter spring summer weekend morning night').split(/\s+/);
+// Hashtag pieces that only push a post into feeds (#fyp, #explorepage, #photooftheday, #reelitfeelit).
+const GENERIC_PIECES = new Set(('fyp foryou foryourpage explore explorepage viral trending trend reel reels insta instagram instagood ig gram ' +
+  'tiktok tok like likes follow followme followers photo pic pics photooftheday picoftheday instadaily daily video videos capcut love vibes ' +
+  'feel feelit it page for you of the day share repost').split(/\s+/));
+
+let hashtagDict = null;
+// The words hashtags are split into: the built-in vocabulary (taxonomy, topics, everyday words), built
+// once. Endings are tried when a piece is looked up (dictWord), so the set holds only the words.
+function hashtagDictionary() {
+  if (hashtagDict) return hashtagDict;
+  const words = new Set();
+  const stems = new Set(); // keyword prefixes ("hik*"): any of a few endings
+  const addPhrase = (p) => {
+    const prefix = String(p).endsWith('*');
+    const body = prefix ? p.slice(0, -1) : String(p);
+    // Most of the vocabulary is plain ASCII: lower-casing it is enough, and much quicker than normalizing.
+    const list = (ASCII.test(body) ? body.toLowerCase() : normalizeText(body)).split(/[^a-z0-9]+/);
+    for (let i = 0; i < list.length; i++) {
+      const w = list[i];
+      if (w.length < 2 || w.length > 30) continue;
+      (prefix && i === list.length - 1 ? stems : words).add(w);
+    }
+  };
+  for (const t of DEFAULT_TAXONOMY) {
+    addPhrase(t.name);
+    for (const list of [t.aliases, t.strong, t.keywords]) for (const p of list || []) addPhrase(p);
+  }
+  for (const [topic, phrases] of TOPICS) { addPhrase(topic); for (const p of phrases) addPhrase(p); }
+  for (const list of Object.values(TOPIC_ALIASES)) for (const p of list) addPhrase(p);
+  for (const list of [COMMON_WORDS, STOPWORDS, HASHTAG_WORDS, GENERIC_PIECES]) for (const w of list) addPhrase(w);
+  hashtagDict = { words, stems };
+  return hashtagDict;
+}
+const PREFIX_ENDS = ['', 'e', 'es', 's', 'ing', 'er', 'ers', 'ed', 'y', 'ies'];
+function dictWord(dict, w) {
+  if (dict.words.has(w)) return true;
+  const n = w.length;
+  if (n > 3 && w.endsWith('s') && dict.words.has(w.slice(0, -1))) return true;
+  if (n > 4 && w.endsWith('es') && dict.words.has(w.slice(0, -2))) return true;
+  if (n > 4 && w.endsWith('ies') && dict.words.has(`${w.slice(0, -3)}y`)) return true;
+  if (n > 5 && w.endsWith('ing') && dict.words.has(`${w.slice(0, -3)}e`)) return true;
+  for (const e of PREFIX_ENDS) if (n - e.length >= 2 && w.endsWith(e) && dict.stems.has(w.slice(0, n - e.length))) return true;
+  return false;
+}
+
+// The words a squashed hashtag is made of, or null when it is one word or can't be read. Fewest words
+// win (word-break DP); a run of letters that is no known word may stand as one piece, at a cost that
+// grows with its length, so "acrylicpainting" reads "acrylic painting" even when "acrylic" is unknown.
+// Such a piece needs five letters, or "potatoes" would read "pota toes" and "relatable" "rela table".
+// `known(w)` adds words of your own (what it learned).
+export function segmentHashtag(tag, known = () => false, { any = false } = {}) {
+  const s = normalizeText(String(tag || '').replace(/^#/, '').replace(/_/g, ' ')).replace(/[^a-z0-9 ]/g, '');
+  if (s.includes(' ')) return s.split(' ').filter(Boolean);
+  if (s.length < 5 || s.length > 40) return null;
+  const dict = hashtagDictionary();
+  const isWord = (w) => dictWord(dict, w) || known(w);
+  if (isWord(s)) return null;
+  const n = s.length;
+  const cost = new Array(n + 1).fill(Infinity);
+  const back = new Array(n + 1).fill(-1);
+  const kind = new Array(n + 1).fill(false);
+  cost[0] = 0;
+  for (let i = 1; i <= n; i++) {
+    for (let j = Math.max(0, i - 30); j < i; j++) {
+      if (cost[j] === Infinity) continue;
+      const w = s.slice(j, i);
+      const len = i - j;
+      let c;
+      let word = false;
+      if (/^\d+$/.test(w)) c = 1;
+      else if (len >= 2 && isWord(w)) { c = len === 2 ? 1.6 : 1; word = true; }
+      else if (len >= 5) c = 1.5 + 0.5 * len;
+      else continue;
+      if (cost[j] + c < cost[i]) { cost[i] = cost[j] + c; back[i] = j; kind[i] = word; }
+    }
+  }
+  if (cost[n] === Infinity) return null;
+  const pieces = [];
+  let knownChars = 0;
+  let telling = false;
+  for (let i = n; i > 0; i = back[i]) {
+    const w = s.slice(back[i], i);
+    pieces.unshift(w);
+    if (kind[i]) {
+      knownChars += w.length;
+      if (w.length >= 3 && !everyday(w) && !STOPWORDS.has(w)) telling = true;
+    }
+  }
+  // One piece is the tag itself; a split with nothing telling in it ("the rapist") is a guess.
+  if (pieces.length < 2 || knownChars < 0.5 * n) return null;
+  if (!telling && !any) return null;
+  return pieces;
+}
+
+// Only pushes the post into feeds: every piece is generic or everyday (#fyp, #explorepage, #reelitfeelit).
+function genericHashtag(tag) {
+  const t = normalizeText(tag).replace(/\s+/g, '');
+  if (GENERIC_PIECES.has(t) || COMMON_WORDS.has(t)) return true;
+  const pieces = segmentHashtag(t, undefined, { any: true });
+  return !!pieces && pieces.every((w) => GENERIC_PIECES.has(w) || everyday(w) || /^\d+$/.test(w));
+}
+
+export function hashtagsOfProduct(product) {
+  const ig = product?.instagram || {};
+  const listed = Array.isArray(ig.hashtags) ? ig.hashtags : [];
+  const raw = listed.length ? listed : [...String(ig.caption || '').matchAll(HASHTAG_RE)].map((m) => m[1]);
+  return [...new Set(raw.map((h) => String(h).replace(/^#/, '').toLowerCase()).filter(Boolean))].slice(0, 30);
+}
+
+// The hashtags field: each tag as it's written (with LAB.hashtagField) and, when it splits, as its words,
+// tags kept apart by commas so no phrase runs from one into the next.
+function hashtagField(product, prefs) {
+  const learned = prefs?.learnedKeywords || {};
+  // The post's own words: "#fallfashion" under "my fall outfits" reads "fall fashion".
+  const ownWords = LAB.hashtagCaptionDict ? new Set(tokenize(withoutHashtags(product?.instagram?.caption)).filter((w) => w.length >= 3)) : null;
+  const known = (w) => w.length >= 3 && ((LAB.hashtagUserDict && (!!learned[w] || !!learned[stem(w)])) || (!!ownWords && ownWords.has(w)));
+  const parts = [];
+  for (const tag of hashtagsOfProduct(product)) {
+    const pieces = LAB.hashtagSegment ? segmentHashtag(tag, known) : null;
+    if (LAB.hashtagGeneric && genericHashtag(tag)) continue;
+    if (LAB.hashtagField) parts.push(normalizeText(tag));
+    if (pieces) parts.push(pieces.filter((w) => !GENERIC_PIECES.has(w)).join(' '));
+  }
+  return parts.filter(Boolean).join(' , ').slice(0, 600);
+}
+
+const withoutHashtags = (text) => String(text || '').replace(HASHTAG_RE, ' ');
+
+function fieldsOf(product, prefs) {
+  const p = product || {};
+  if (!p.instagram || !(LAB.hashtagField || LAB.hashtagSegment)) return baseFields(p);
+  // With its own field, a post's hashtags leave the caption, so each counts once, at its own weight.
+  const fields = LAB.hashtagField
+    ? baseFields({ ...p, description: withoutHashtags(p.description), instagram: { ...p.instagram, caption: withoutHashtags(p.instagram.caption) } })
+    : baseFields(p);
+  fields.hashtags = hashtagField(p, prefs);
+  return fields;
+}
+
+function baseFields(product) {
   const p = product || {};
   const ig = p.instagram || {};
   const fields = {
@@ -627,6 +777,19 @@ export function salientTerms(product, max = 12) {
   // A post's hashtags are the creator's own labels (#legday, #vanlife): the words most likely to turn
   // up on the next post that belongs in the same place. A post's title is only its caption's first line.
   const tags = (Array.isArray(product?.instagram?.hashtags) ? product.instagram.hashtags : []).map((h) => stem(normalizeText(h).replace(/\s+/g, ''))).filter((t) => learnable(t) && !STOPWORDS.has(t) && !seen.has(t));
+  // Lab: a squashed tag is also learned as its words ("#mealprepideas" teaches "meal prep" and "prep"),
+  // so the next post's #mealprep, or "meal prep" in its caption, finds the same place.
+  if (LAB.hashtagLearn) {
+    for (const h of Array.isArray(product?.instagram?.hashtags) ? product.instagram.hashtags : []) {
+      const pieces = segmentHashtag(h);
+      if (!pieces) continue;
+      const st = pieces.filter((w) => !GENERIC_PIECES.has(w)).map(stem).filter((w) => w.length >= 3 && !STOPWORDS.has(w));
+      for (let i = 0; i < st.length; i++) {
+        if (i < st.length - 1 && learnable(`${st[i]} ${st[i + 1]}`) && !seen.has(`${st[i]} ${st[i + 1]}`)) tags.push(`${st[i]} ${st[i + 1]}`);
+        if (learnable(st[i]) && !seen.has(st[i])) tags.push(st[i]);
+      }
+    }
+  }
   const who = creatorTerm(product);
   // A post's caption says more than its first line (the title): its first few telling words are learned
   // too, so one move teaches enough for the next post like it to be recognised.
@@ -647,7 +810,8 @@ export function salientTerms(product, max = 12) {
   body.push(...pool.slice(0, capTerms));
   const extra = [];
   if (LAB.emoji === 'field') for (const w of emojiWords(`${title} ${product?.instagram?.caption || ''}`, { laugh: !!LAB.laugh }).map(stem)) if (!seen.has(w) && !body.includes(w)) extra.push(w);
-  return [...terms.slice(0, max), ...[...new Set(tags)].slice(0, 8), ...body, ...extra.slice(0, 3), ...(who ? [who] : [])];
+  const out = [...terms.slice(0, max), ...[...new Set(tags)].slice(0, LAB.hashtagLearn ? 14 : 8), ...body, ...extra.slice(0, 3), ...(who ? [who] : [])];
+  return LAB.hashtagLearn ? [...new Set(out)] : out;
 }
 
 // --- scoring ---------------------------------------------------------------------
@@ -742,7 +906,7 @@ function scanOf(fields, prefs) {
     if (field === 'retailer') continue; // handled by retailer preferences
     const f = { field, text, stems: null, grams: null };
     if (field !== 'creator') {
-      if (NAME_FIELDS.has(field)) f.stems = new Set(tokenize(text).map(stem));
+      if (NAME_FIELDS.has(field) || (LAB.hashtagNames && field === 'hashtags')) f.stems = new Set(tokenize(text).map(stem));
       if (hasLearned) {
         const stems = tokenize(text).map(stem);
         const grams = new Set(stems);
@@ -1012,6 +1176,7 @@ function labReset() {
   // Built with stem() and normalizeText(), which switches change (text: stem, urls, emoji).
   groupWords = null;
   splitter = null;
+  hashtagDict = null;
   affinityCache = new WeakMap();
 }
 function clusterAffinity(learned) {
@@ -1174,7 +1339,7 @@ export function classify(product, context = {}) {
   const settings = context.settings || {};
   const threshold = Number.isFinite(Number(prefs.confidenceThreshold)) ? Number(prefs.confidenceThreshold) : 0.6;
 
-  const fields = fieldsOf(product);
+  const fields = fieldsOf(product, prefs);
   const candidates = buildCandidates(collections, prefs, settings);
   // What the lab looks at when it tries other ways to be sure (tools/qa/calibration-curve.mjs); null in the app.
   let feat = null;
@@ -1195,7 +1360,7 @@ export function classify(product, context = {}) {
   let all = [];
   // The save's own words, as learned words are written (stems and pairs of them), and its account.
   const own = new Set(fields.creator ? [fields.creator] : []);
-  for (const f of ['title', 'description', 'caption', 'alt', 'emoji']) {
+  for (const f of ['title', 'description', 'caption', 'alt', 'emoji', 'hashtags']) {
     const stems = tokenize(fields[f] || '').map(stem);
     stems.forEach((t, i) => { own.add(t); if (i < stems.length - 1) own.add(`${t} ${stems[i + 1]}`); });
   }
@@ -1236,7 +1401,7 @@ export function classify(product, context = {}) {
     const key = `${m.candidateIndex}|${m.field}|${m.keyword}`;
     if (seen.has(key)) return;
     seen.add(key);
-    const fw = FIELD_WEIGHTS[m.field] || 1;
+    const fw = m.field === 'hashtags' ? (LAB.hashtagWeight ?? 1.2) : FIELD_WEIGHTS[m.field] || 1;
     scores[m.candidateIndex] += fw * m.weight;
     if (m.kind === 'user') userScores[m.candidateIndex] += fw * m.weight;
     if (m.kind === 'topic') topicHits[m.candidateIndex].add(m.keyword);
@@ -1248,7 +1413,7 @@ export function classify(product, context = {}) {
       (pts.words ||= new Map()).set(wk, (pts.words.get(wk) || 0) + fw * m.weight);
       (pts.fields ||= new Set()).add(m.field);
     }
-    if (IDENTITY_FIELDS.has(m.field) || IDENTITY_KINDS.has(m.kind)) identified[m.candidateIndex] = true;
+    if (IDENTITY_FIELDS.has(m.field) || IDENTITY_KINDS.has(m.kind) || (LAB.hashtagIdentity && m.field === 'hashtags')) identified[m.candidateIndex] = true;
     if (explain[m.candidateIndex].length < 4) explain[m.candidateIndex].push(m);
   };
   // The user's keyword goes first, so it's the one counted when a built-in word is the
@@ -1348,7 +1513,7 @@ export function classify(product, context = {}) {
     const mine = all.filter((m) => candidates[m.candidateIndex] === top.cand);
     const single = (m) => !(m.kind === 'learned' && m.keyword.includes(' '));
     const words = new Set(mine.filter(single).map((m) => m.keyword));
-    const leading = mine.some((m) => single(m) && (m.field === 'title' || m.field === 'creator' || (m.kind !== 'learned' && m.kind !== 'group')));
+    const leading = mine.some((m) => single(m) && (m.field === 'title' || m.field === 'creator' || (LAB.hashtagLeading && m.field === 'hashtags') || (m.kind !== 'learned' && m.kind !== 'group')));
     const who = (prefs.learnedKeywords || {})[fields.creator];
     const account = !!who && top.cand.id && who[top.cand.id] >= 2 * LESSON.light && learnedWeight(who, top.cand.id) >= 0.75 * who[top.cand.id];
     const named = account || mine.some((m) => m.kind === 'strong' || m.kind === 'name' || m.field === 'instagramCollection');

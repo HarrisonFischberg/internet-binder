@@ -111,3 +111,34 @@ VARIANTS['cooccur-mix'] = { fuzzy: true, groups: true, bridge: 'groups', kindBri
 VARIANTS['cooccur-mix-x2'] = { fuzzy: true, groups: true, bridge: 'groups', kindBridge: true, factors: { bridge: 1, kind: 1 } };
 VARIANTS['cooccur-groups15'] = { groups: true, groupWeight: 1.5 };
 VARIANTS['cooccur-rec'] = { fuzzy: true, groups: true, groupWeight: 1, bridge: 'groups' };
+
+// Hashtags (categorizer.js, "hashtags (lab)"):
+//   hashtagSegment  split squashed tags into words (#mealprepideas -> meal prep ideas) into a hashtags field
+//   hashtagGeneric  drop feed-only tags (#fyp, #explorepage, #photooftheday)
+//   hashtagField    move tags out of the caption/description into their own field (squashed + split)
+//   hashtagWeight   that field's weight (caption is 1.2)
+//   hashtagUserDict learned words also split tags (classify only; learning uses the built-in words)
+//   hashtagLearn    learn a tag's words too, not only the squashed tag
+//   hashtagLeading / hashtagNames / hashtagIdentity  a tag counts like the title for the post gate /
+//                   collection-name matches / identity evidence
+//   hashtagCaptionDict  the post's own caption words also split its tags
+// (text-hashsplit is another way to split tags: into a `tagwords` field, with the built-in words only.)
+const seg = { hashtagSegment: true, hashtagGeneric: true };
+const field = { hashtagField: true, hashtagSegment: true, hashtagGeneric: true };
+Object.assign(VARIANTS, {
+  'hashtags-seg': { ...seg },
+  'hashtags-seg-w2': { ...seg, hashtagWeight: 2 },
+  'hashtags-seg-dict': { ...seg, hashtagUserDict: true },
+  'hashtags-seg-learn': { ...seg, hashtagUserDict: true, hashtagLearn: true },
+  'hashtags-field': { ...field },
+  'hashtags-field-w2': { ...field, hashtagWeight: 2 },
+  'hashtags-field-learn': { ...field, hashtagUserDict: true, hashtagLearn: true },
+  'hashtags-field-lead': { ...field, hashtagUserDict: true, hashtagLearn: true, hashtagLeading: true },
+  'hashtags-field-names': { ...field, hashtagUserDict: true, hashtagLearn: true, hashtagNames: true },
+  'hashtags-field-all': { ...field, hashtagUserDict: true, hashtagLearn: true, hashtagLeading: true, hashtagNames: true, hashtagIdentity: true },
+  'hashtags-field-all-w15': { ...field, hashtagUserDict: true, hashtagLearn: true, hashtagLeading: true, hashtagNames: true, hashtagIdentity: true, hashtagWeight: 1.5 },
+  'hashtags-field-all-w2': { ...field, hashtagUserDict: true, hashtagLearn: true, hashtagLeading: true, hashtagNames: true, hashtagIdentity: true, hashtagWeight: 2 },
+  'hashtags-field-all-w3': { ...field, hashtagUserDict: true, hashtagLearn: true, hashtagLeading: true, hashtagNames: true, hashtagIdentity: true, hashtagWeight: 3 },
+  'hashtags-field-learn-w2': { ...field, hashtagUserDict: true, hashtagLearn: true, hashtagWeight: 2 },
+  'hashtags-field-learn-cap-w2': { ...field, hashtagUserDict: true, hashtagCaptionDict: true, hashtagLearn: true, hashtagWeight: 2 },
+});
