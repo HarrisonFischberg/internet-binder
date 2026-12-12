@@ -40,12 +40,13 @@ Internet Binder has no server, no account, no analytics and no advertising. It c
   without cookies, for its cover or poster.
   *Picking a collection in the share sheet*: when a save you share lands in Review, the share sheet asks
   where it fits while its three choices are on screen, so the likeliest one can come first. It is read by
-  whoever reads your new saves: with Prefer my key on, your provider (the save's title, caption, hashtags,
-  description, note and site, your collections' names and a few titles you filed in each, as in Fix with
+  whoever reads your new saves: with Prefer my key on, your provider (the save's title, caption, creator,
+  hashtags, description, note and site, your collections' names and a few titles you filed in each, as in Fix with
   AI), or Apple Intelligence on the device when your provider can't answer within a few seconds; with
   Prefer my key off, Apple Intelligence alone where it's on (your provider only where it isn't, as for
   every new save). Nothing is filed by it, and the tidy after the save reuses the answer instead of
-  asking again, unless you've changed the save's note or title since.
+  asking again, unless you've changed the save's note or title since. It is asked as soon as the
+  choices appear, so with Prefer my key on a save you then Undo has already been read by your provider.
 - **Wish List: Find deals**, only when you tap Find deals on a save or Check all, and only with your own AI
   key (Anthropic or OpenAI; Apple Intelligence can't search the web, so without a key nothing is sent):
   the product's name, brand, model, colour or size, the price and shop it was saved from, its shop link,
