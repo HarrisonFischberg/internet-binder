@@ -27,6 +27,7 @@
 
 import { DEFAULT_TAXONOMY, STOPWORDS } from './taxonomy.js';
 import { TOPICS, TOPIC_ALIASES } from './topics.js';
+import { lightSuffix, emojiWords, spellEmoji, FOREIGN_COMMON, glossWords, makeSplitter } from './terms.js';
 
 // Social sites: everything from them shares one host, so where you file Instagram posts says nothing
 // about the next one ("you usually file items from instagram.com in Interesting" turned every post into Interesting).
@@ -66,6 +67,10 @@ const FIELD_WEIGHTS = {
   caption: 1.2,
   retailer: 1,
   creator: 3, // the account a post is from, as you've filed its posts ("@thatchef", learned only)
+  // Lab only (LAB.emoji 'field', LAB.gloss, LAB.hashsplit): words a post's text stands for.
+  emoji: 1.2,
+  gloss: 1.2,
+  tagwords: 1.2,
 };
 // Saves that skip any preview (toolbar icon, on-page buttons, right-click) only
 // file an item straight into a collection at or above this confidence.
@@ -82,8 +87,15 @@ const BUILT_IN_KINDS = new Set(['strong', 'regular', 'name', 'topic']);
 
 // --- text helpers ------------------------------------------------------------
 
+// Lab (LAB.urls, LAB.mentions): links and @mentions inside a caption.
+const URL_IN_TEXT = /\bhttps?:\/\/\S+|\bwww\.\S+|\b[\w-]+\.(?:com|ly|io|co|net|org|app|me|link|gl|gg|tv|to)\/\S*/gi;
+const MENTION = /(^|[^\p{L}\p{N}_])@[\p{L}\p{N}_.]+/gu;
 export function normalizeText(text) {
-  return String(text || '')
+  let raw = String(text || '');
+  if (LAB.urls) raw = raw.replace(URL_IN_TEXT, ' ');
+  if (LAB.mentions === 'drop') raw = raw.replace(MENTION, '$1 ');
+  if (LAB.emoji === 'inline') raw = spellEmoji(raw, { laugh: !!LAB.laugh });
+  return raw
     .normalize('NFD')
     .replace(/\p{M}/gu, '')
     .toLowerCase()
@@ -94,6 +106,10 @@ export function normalizeText(text) {
 }
 
 export function stem(word) {
+  const w = baseStem(word);
+  return LAB.stem ? lightSuffix(w) : w;
+}
+function baseStem(word) {
   let w = word.toLowerCase();
   if (w.length <= 3) return w;
   if (w.endsWith('ies') && w.length > 4) return w.slice(0, -3) + 'y';
@@ -107,8 +123,10 @@ export function tokenize(text) {
   return normalizeText(text)
     .split(/[\s/,;:()[\]{}"!?]+/)
     .map((t) => t.replace(/^[-.&+']+|[-.&+']+$/g, ''))
-    .filter((t) => t.length > 1 && !STOPWORDS.has(t) && !/^\d+([.,]\d+)?$/.test(t));
+    .filter((t) => t.length > 1 && !STOPWORDS.has(t) && !/^\d+([.,]\d+)?$/.test(t) && !(LAB.units && UNIT_TOKEN.test(t) && !/^\d+k$/.test(t)));
 }
+// Lab (LAB.units): a number with a unit or an ordinal ("30min", "200g", "3x10", "1st"); "5k" is a race.
+const UNIT_TOKEN = /^\d+(?:[.,]\d+)?(?:x\d+)?[\p{L}]{0,5}$|^\d+x\d+$/u;
 
 function escapeRegex(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -324,6 +342,12 @@ function fieldsOf(product) {
     retailer: normalizeText([p.retailer, p.host, p.brand].filter(Boolean).join(' ')),
     creator: creatorTerm(p),
   };
+  if (LAB.emoji === 'field') fields.emoji = emojiWords(`${p.title || ''} ${p.description || ''} ${ig.caption || ''}`, { laugh: !!LAB.laugh }).join(' , ');
+  if (LAB.gloss) {
+    const toks = tokenize(`${fields.title} , ${fields.caption || fields.description}`);
+    fields.gloss = glossWords(toks, { laughter: LAB.gloss !== 'nolaugh' }).join(' , ');
+  }
+  if (LAB.hashsplit) fields.tagwords = hashtagWords(p).join(' , ');
   return fields;
 }
 
@@ -349,7 +373,30 @@ const COMMON_WORDS = new Set(('i me my mine we us our you your yours he him his 
   'but because while though although unless until whether if else maybe perhaps might must may shall cannot across around through during ' +
   'send sent click tap swipe drop below above check tag tagged repost credit via').split(/\s+/));
 // Contractions ("i'll", "you'll", "isn't", and "it'" once its s is stemmed off) are everyday words too.
-const everyday = (w) => COMMON_WORDS.has(w) || w.includes("'");
+const everyday = (w) => COMMON_WORDS.has(w) || w.includes("'") || (LAB.foreign && foreignCommon().has(w));
+// Lab (LAB.foreign): everyday words in other languages, as written and as stemmed.
+let foreignCache = null;
+function foreignCommon() {
+  const key = LAB.stem ? 'light' : 'base';
+  if (!foreignCache || foreignCache.key !== key) foreignCache = { key, set: new Set([...FOREIGN_COMMON].flatMap((w) => [w, stem(w)])) };
+  return foreignCache.set;
+}
+// Lab (LAB.hashsplit): a long hashtag as the known words it is made of ("promptengineering").
+let splitter = null;
+function hashtagWords(p) {
+  if (!splitter) {
+    const vocab = new Set();
+    const addPhrase = (k) => normalizeText(String(k).replace(/\*$/, '')).split(/[\s-]+/).forEach((w) => vocab.add(w));
+    for (const t of DEFAULT_TAXONOMY) [...t.strong, ...t.keywords].forEach(addPhrase);
+    for (const [, phrases] of TOPICS) phrases.forEach(addPhrase);
+    for (const w of [...vocab]) if (STOPWORDS.has(w) || COMMON_WORDS.has(w)) vocab.delete(w);
+    splitter = makeSplitter(vocab);
+  }
+  const tags = Array.isArray(p?.instagram?.hashtags) ? p.instagram.hashtags : [];
+  const out = new Set();
+  for (const h of tags.slice(0, 30)) { const w = splitter(h); if (w) out.add(w); }
+  return [...out];
+}
 const learnable = (t) => t.length >= 3 && !everyday(t) && !t.split(' ').every(everyday);
 
 const CAPTION_TERMS = 12;
@@ -383,11 +430,23 @@ export function salientTerms(product, max = 12) {
   // A post's caption says more than its first line (the title): its first few telling words are learned
   // too, so one move teaches enough for the next post like it to be recognised.
   const body = [];
-  for (const t of tokenize(String(product?.instagram?.caption || '').slice(0, 600)).map(stem)) {
-    if (body.length >= CAPTION_TERMS) break;
-    if (t.length >= 4 && !everyday(t) && !seen.has(t) && !body.includes(t)) body.push(t);
+  const capTerms = LAB.capTerms || CAPTION_TERMS;
+  const pool = [];
+  for (const t of tokenize(String(product?.instagram?.caption || '').slice(0, LAB.capChars || 600)).map(stem)) {
+    if (!LAB.capPick && pool.length >= capTerms) break;
+    if (t.length >= 4 && !everyday(t) && !seen.has(t) && !pool.includes(t)) pool.push(t);
   }
-  return [...terms.slice(0, max), ...[...new Set(tags)].slice(0, 8), ...body, ...(who ? [who] : [])];
+  if (LAB.capPick === 'long') pool.sort((a, b) => b.length - a.length);
+  else if (LAB.capPick === 'rare' || LAB.capPick === 'recur') {
+    // How many saves of the library being learned hold the word (learnFromSaves sets docFreq).
+    const df = (t) => (docFreq ? docFreq.get(t) || 0 : 0);
+    const rank = (t) => (df(t) >= 2 ? (LAB.capPick === 'rare' ? df(t) : 0) : Infinity);
+    pool.sort((a, b) => rank(a) - rank(b) || (docFreq ? 0 : b.length - a.length));
+  }
+  body.push(...pool.slice(0, capTerms));
+  const extra = [];
+  if (LAB.emoji === 'field') for (const w of emojiWords(`${title} ${product?.instagram?.caption || ''}`, { laugh: !!LAB.laugh }).map(stem)) if (!seen.has(w) && !body.includes(w)) extra.push(w);
+  return [...terms.slice(0, max), ...[...new Set(tags)].slice(0, 8), ...body, ...extra.slice(0, 3), ...(who ? [who] : [])];
 }
 
 // --- scoring ---------------------------------------------------------------------
@@ -556,7 +615,7 @@ export function classify(product, context = {}) {
   let all = [];
   // The save's own words, as learned words are written (stems and pairs of them), and its account.
   const own = new Set(fields.creator ? [fields.creator] : []);
-  for (const f of ['title', 'description', 'caption', 'alt']) {
+  for (const f of ['title', 'description', 'caption', 'alt', 'emoji']) {
     const stems = tokenize(fields[f] || '').map(stem);
     stems.forEach((t, i) => { own.add(t); if (i < stems.length - 1) own.add(`${t} ${stems[i + 1]}`); });
   }
@@ -836,7 +895,41 @@ function teach(next, product, fromId, toId, options) {
 
 // Saves already sitting in collections, each a kept suggestion: how the sorter catches up on a
 // library filed before it learned this way. One copy for the lot, so a big library stays quick.
+// Lab (LAB.stem): a library learned with the plain stemmer, rewritten for the light one. Stored words are
+// already plural-stripped, and the light stemmer only strips -ing / -ed after that, so rewriting each word
+// of a stored term gives the term the new stemmer would have learned. Words that become one ("cooking" and
+// "cook") add up, capped like any learned weight. Run once (prefs.termStyle marks it): the light stemmer
+// isn't meant to run twice on a word.
+export function restemPrefs(prefs) {
+  if (!prefs || prefs.termStyle === 2) return prefs;
+  const re = (term) => (term.startsWith('@') ? term : term.split(' ').map(lightSuffix).join(' '));
+  const merge = (map) => {
+    const out = {};
+    for (const [term, entry] of Object.entries(map || {})) {
+      const e = (out[re(term)] ||= {});
+      for (const [id, w] of Object.entries(entry || {})) e[id] = Math.min(MAX_LEARNED_WEIGHT, (e[id] || 0) + (Number(w) || 0));
+    }
+    return out;
+  };
+  return {
+    ...prefs,
+    termStyle: 2,
+    learnedKeywords: merge(prefs.learnedKeywords),
+    learnedKinds: merge(prefs.learnedKinds),
+    corrections: (prefs.corrections || []).map((c) => (Array.isArray(c?.terms) ? { ...c, terms: [...new Set(c.terms.map((t) => (typeof t === 'string' ? re(t) : t)))] } : c)),
+  };
+}
+
+// Lab (LAB.capPick 'rare' / 'recur'): how many of the saves being learned hold each caption word.
+let docFreq = null;
 export function learnFromSaves(saves, prefs) {
+  if (LAB.capPick === 'rare' || LAB.capPick === 'recur') {
+    docFreq = new Map();
+    for (const s of saves || []) for (const t of new Set(tokenize(String(s?.instagram?.caption || '').slice(0, LAB.capChars || 600)).map(stem))) docFreq.set(t, (docFreq.get(t) || 0) + 1);
+  }
+  try { return learnFromSavesNow(saves, prefs); } finally { docFreq = null; }
+}
+function learnFromSavesNow(saves, prefs) {
   const next = copyForLearning(prefs);
   for (const s of saves || []) {
     if (s?.collectionId && s.title) teach(next, s, null, s.collectionId, { confirm: true });
