@@ -1,8 +1,8 @@
 // How a save's text becomes words, beyond the plain tokenizer in categorizer.js: a light suffix
 // stemmer, topical emoji as words, everyday words in other languages, a small glossary from other
 // languages into the words the built-in topics know, and long hashtags split into known words.
-// Used through the sorter's switches (categorizer.js LAB). The app ships the stemmer, the glossary, the
-// everyday foreign words and the hashtag splitter (SHIPPED); topical emoji stay lab only.
+// Used through the sorter's switches (categorizer.js LAB). The app ships the glossary, the everyday
+// foreign words and the hashtag splitter (SHIPPED); the stemmer and topical emoji stay lab only.
 
 // --- light suffix stemmer ------------------------------------------------------------------------
 // Runs after the plural stripper. Only -ing and -ed: they carry the same topic as the bare word
