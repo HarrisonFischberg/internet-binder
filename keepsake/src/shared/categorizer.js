@@ -27,6 +27,7 @@
 
 import { DEFAULT_TAXONOMY, STOPWORDS } from './taxonomy.js';
 import { TOPICS, TOPIC_ALIASES } from './topics.js';
+import { EXTRA_ALIASES, EXTRA_WORDS, TRIM, EXTRA_TOPICS, EXTRA_TOPIC_ALIASES, CURIOUS_TOPIC, CURIOUS_ALIASES, RELATED, SOCIAL_SOFT, TAX_ALIASES } from './topic-vocab.js';
 
 // Social sites: everything from them shares one host, so where you file Instagram posts says nothing
 // about the next one ("you usually file items from instagram.com in Interesting" turned every post into Interesting).
@@ -36,13 +37,72 @@ export const isSocialHost = (host) => SOCIAL_HOST.test(String(host || '').toLowe
 // A collection named for a topic ("AI", "Funny", "Business ideas") takes that topic's words
 // (src/shared/topics.js), so a post about Claude prompts finds an "AI" collection with no keywords typed.
 // Only an exact name or a listed alias counts: "Ai art" is not "AI".
-function topicWordsFor(collection) {
+function topicWordsFor(collection, collections) {
+  if (LAB.vocabAliases || LAB.vocabWords || LAB.vocabTrim || LAB.vocabTopics || LAB.vocabCurious || LAB.vocabBorrow || LAB.vocabTokens || LAB.vocabJoin) return labTopicWordsFor(collection, collections || []);
   const names = [collection.name, ...(collection.aliases || [])].map(normalizeName).filter(Boolean);
   for (const [topic, phrases] of TOPICS) {
     const all = [topic, ...(TOPIC_ALIASES[topic] || [])].map(normalizeName);
     if (names.some((n) => all.includes(n))) return phrases.map((p) => p.toLowerCase()).filter((p) => p.length >= 2);
   }
   return [];
+}
+
+// Lab only (LAB.vocab*, tools/qa/sorter-lab.mjs): the topic vocabulary with topic-vocab.js's additions.
+let labTopicCache = { key: '', topics: null };
+function labTopics() {
+  const key = ['vocabAliases', 'vocabWords', 'vocabTrim', 'vocabTopics', 'vocabCurious', 'vocabJoin'].map((k) => JSON.stringify(LAB[k] || 0)).join('|');
+  if (labTopicCache.key === key) return labTopicCache.topics;
+  let list = TOPICS.map(([name, phrases]) => [name, phrases.slice(), [name, ...(TOPIC_ALIASES[name] || [])]]);
+  if (LAB.vocabTopics) {
+    // The new topics go first, so "Roadtrip" is a road trip collection, not Travel.
+    // true for all of them, or a list of their names.
+    const pick = EXTRA_TOPICS.filter(([n]) => LAB.vocabTopics === true || (Array.isArray(LAB.vocabTopics) && LAB.vocabTopics.includes(n)));
+    list = [...pick.map(([n, p]) => [n, p.slice(), [n, ...(EXTRA_TOPIC_ALIASES[n] || [])]]), ...list];
+  }
+  if (LAB.vocabCurious) list.push([CURIOUS_TOPIC[0], CURIOUS_TOPIC[1].slice(), CURIOUS_ALIASES.slice()]);
+  for (const t of list) {
+    if (LAB.vocabTrim && TRIM[t[0]]) t[1] = t[1].filter((p) => !TRIM[t[0]].includes(p));
+    if (LAB.vocabWords && EXTRA_WORDS[t[0]]) t[1].push(...EXTRA_WORDS[t[0]]);
+    if (LAB.vocabAliases && EXTRA_ALIASES[t[0]]) t[2].push(...EXTRA_ALIASES[t[0]]);
+    if (LAB.vocabJoin) {
+      // A hashtag is a phrase with its spaces taken out (#airfryer, #mealprep, #roadtrip).
+      for (const p of t[1].slice()) if (/^[\p{L} ]+$/u.test(p) && p.includes(' ') && p.replace(/ /g, '').length >= 7) t[1].push(p.replace(/ /g, ''));
+    }
+    t[1] = [...new Set(t[1].map((p) => p.toLowerCase()).filter((p) => p.length >= 2))];
+    t[2] = t[2].map(normalizeName).filter(Boolean);
+  }
+  labTopicCache = { key, topics: list };
+  return list;
+}
+const GENERIC_NAME_TOKENS = new Set(['nice', 'cool', 'good', 'best', 'fun', 'new', 'old', 'random', 'misc', 'other', 'idea', 'tip', 'hack', 'inspo', 'inspiration', 'save', 'later']);
+function labTopicsOfName(names, topics) {
+  const whole = topics.find((t) => names.some((n) => t[2].includes(n)));
+  if (whole) return [whole];
+  if (!LAB.vocabTokens) return [];
+  // "Photography and Video ideas": each word of the name that is a topic's own name or alias.
+  const out = [];
+  for (const n of names) for (const tok of n.split(' ')) {
+    if (GENERIC_NAME_TOKENS.has(tok)) continue;
+    const t = topics.find((x) => x[2].includes(tok));
+    if (t && !out.includes(t)) out.push(t);
+  }
+  return out;
+}
+function labTopicWordsFor(collection, collections) {
+  const topics = labTopics();
+  const namesOf = (c) => [c.name, ...(c.aliases || [])].map(normalizeName).filter(Boolean);
+  const mine = labTopicsOfName(namesOf(collection), topics);
+  if (!mine.length) return [];
+  const words = mine.flatMap((t) => t[1]);
+  if (LAB.vocabBorrow) {
+    const others = new Set(collections.filter((c) => c.id !== collection.id).flatMap((c) => labTopicsOfName(namesOf(c), topics)).map((t) => t[0]));
+    for (const t of mine) for (const r of RELATED[t[0]] || []) {
+      if (others.has(r) || mine.some((x) => x[0] === r)) continue;
+      const rel = topics.find((x) => x[0] === r);
+      if (rel) words.push(...rel[1]);
+    }
+  }
+  return [...new Set(words)];
 }
 
 // Switches for trying sorter ideas side by side (tools/qa/sorter-lab.mjs). Always empty in the app,
@@ -266,8 +326,11 @@ export function resolveTaxonomy(collection) {
   let best = null;
   let bestScore = 0;
   for (const t of DEFAULT_TAXONOMY) {
-    for (const cand of [t.name, ...t.aliases]) {
-      const s = nameSimilarity(cand, collection.name);
+    // Lab (vocabTax): a little extra for the category whose own name it is, so a tie goes there
+    // ("Music" is Music & Instruments, not Books & Media, which lists music among its aliases).
+    const own = LAB.vocabTax ? 0.001 * nameSimilarity(t.name, collection.name) : 0;
+    for (const cand of [t.name, ...t.aliases, ...(LAB.vocabTax ? TAX_ALIASES[t.key] || [] : [])]) {
+      const s = nameSimilarity(cand, collection.name) + (nameSimilarity(cand, collection.name) >= 0.8 ? own : 0);
       if (s > bestScore) {
         bestScore = s;
         best = t;
@@ -397,10 +460,20 @@ function buildCandidates(collections, prefs, settings) {
   const covered = new Set();
   // An alias gives way to a collection with that name: "food" means Food, not Kitchen.
   const ownNames = new Map(collections.map((c) => [normalizeName(c.name), c.id]));
+  // Lab (vocabFade = n): a collection that has learned n words or more of its own leans on them, and its
+  // topic's built-in words count as much as a learned word of middling weight, not a strong one.
+  const learnedCount = new Map();
+  if (LAB.vocabFade) {
+    for (const e of Object.values(prefs?.learnedKeywords || {})) {
+      let best = null; let bw = 0;
+      for (const [id, w] of Object.entries(e || {})) if (w > bw) { bw = w; best = id; }
+      if (best) learnedCount.set(best, (learnedCount.get(best) || 0) + 1);
+    }
+  }
   for (const c of collections) {
     const tax = taxonomyFor(c, collections);
     if (tax) covered.add(tax.key);
-    const topic = topicWordsFor(c);
+    const topic = topicWordsFor(c, collections);
     candidates.push({
       id: c.id,
       name: c.name,
@@ -408,6 +481,7 @@ function buildCandidates(collections, prefs, settings) {
       virtual: false,
       strong: [...(tax ? tax.strong : []), ...topic],
       topic: new Set(topic),
+      topicWeight: LAB.vocabFade && (learnedCount.get(c.id) || 0) >= LAB.vocabFade ? (LAB.vocabFadeTo || 2) : KW_WEIGHT.strong,
       regular: tax ? tax.keywords : [],
       user: c.keywords || [],
       nameTokens: [c.name, ...(c.aliases || [])].map(normalizeName).filter((t) => t && (!ownNames.has(t) || ownNames.get(t) === c.id)),
@@ -445,8 +519,9 @@ function taughtElsewhere(matched, candidateId, learned) {
   return claimed(stems.join(' ')) || (stems.length > 1 && stems.every(claimed));
 }
 
-function collectMatches(candidate, candidateIndex, fields, prefs, recent = new Map()) {
+function collectMatches(candidate, candidateIndex, fields, prefs, recent = new Map(), social = false) {
   const matches = [];
+  const topicWeight = candidate.topicWeight || KW_WEIGHT.strong;
   // What a learned word is worth here: its weight, more while your latest move of a save with that word
   // is fresh and came here, less while it's fresh and was moved out of here (recentLessons).
   const learnedHere = (g) => {
@@ -475,7 +550,11 @@ function collectMatches(candidate, candidateIndex, fields, prefs, recent = new M
     }
     for (const kw of candidate.strong) {
       const m = matchKeyword(kw, text);
-      if (m) add(field, kw, m, KW_WEIGHT.strong, candidate.topic?.has(kw) ? 'topic' : 'strong');
+      if (!m) continue;
+      const isTopic = candidate.topic?.has(kw);
+      // Lab (vocabSocial): a shopping word that is an everyday word in a post counts as an ordinary keyword there.
+      if (social && !isTopic && LAB.vocabSocial && SOCIAL_SOFT.has(kw)) add(field, kw, m, KW_WEIGHT.regular, 'regular');
+      else add(field, kw, m, isTopic ? topicWeight : KW_WEIGHT.strong, isTopic ? 'topic' : 'strong');
     }
     for (const kw of candidate.regular) {
       const m = matchKeyword(kw, text);
@@ -561,8 +640,9 @@ export function classify(product, context = {}) {
     stems.forEach((t, i) => { own.add(t); if (i < stems.length - 1) own.add(`${t} ${stems[i + 1]}`); });
   }
   const recent = recentLessons(prefs, context.now, (t) => own.has(t));
+  const social = !!(product?.instagram || isSocialHost(product?.host || ''));
   candidates.forEach((cand, i) => {
-    all = all.concat(collectMatches(cand, i, fields, prefs, recent));
+    all = all.concat(collectMatches(cand, i, fields, prefs, recent, social));
   });
   all = applyDominance(all);
   // A collection named for a topic owns that topic's words: "Claude" says your AI collection, not
