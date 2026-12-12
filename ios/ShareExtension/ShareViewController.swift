@@ -51,6 +51,7 @@ final class ShareViewController: UIViewController {
         state.retry = { [weak self] in
             // One save at a time: a second tap on Try again does nothing while the first is still going.
             guard let self, !state.running else { return }
+            state.running = true
             let items = extensionContext?.inputItems as? [NSExtensionItem] ?? []
             state.phase = .saving
             state.keepNoticeReady()
@@ -180,7 +181,7 @@ final class ShareState {
     var retry: () -> Void = {}
     /// Reading and saving what was shared; Done waits on it if it's still going.
     var capture: Task<Void, Never>?
-    private(set) var running = false
+    var running = false
     var savingLabel = "Reading shared content"
     var errorMessage: String?
     private(set) var filing = false
