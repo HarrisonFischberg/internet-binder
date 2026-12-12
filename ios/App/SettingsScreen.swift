@@ -12,6 +12,7 @@ struct SettingsScreen: View {
     @State private var settings: [String: Any] = [:]
     @State private var aiOn = false
     @State private var preferKey = false
+    @State private var autoFile = false
     @State private var readPosts = true
     @State private var readXPosts = true
     @State private var readLinks = true
@@ -166,6 +167,14 @@ struct SettingsScreen: View {
                     .disabled(model.aiRun != nil)
             }
             RunAIOnImportedButton()
+            if model.aiReady {
+                // Off by default: the sorter files each new save on this iPhone in about 30 ms (filing.js autoFiles).
+                Toggle("AI files new saves", isOn: Binding(get: { autoFile }, set: { on in
+                    autoFile = on
+                    Task { try? await model.library?.updateSettings(["ai": ["autoFile": on]]) }
+                }))
+                .accessibilityIdentifier("autoFile")
+            }
         } header: { Text("AI") } footer: {
             Text(appleFooter)
         }
@@ -182,7 +191,7 @@ struct SettingsScreen: View {
 
     private var appleFooter: String {
         switch model.appleAI {
-        case .ready: "Reads your saves on this iPhone as they come in and whenever you open the app: what each one is, its details, a cleaner title and a collection. Nothing leaves your iPhone. What it can't work out stays as it is."
+        case .ready: "Reads your saves on this iPhone as they come in and whenever you open the app: what each one is, its details and a cleaner title. Nothing leaves your iPhone. What it can't work out stays as it is. The sorter picks each save's collection right away; turn on AI files new saves to have the AI pick one too, or tap Fix with AI on the saves you choose."
         case .off: "Turn on Apple Intelligence in the Settings app (Apple Intelligence & Siri), and Internet Binder reads your saves on this iPhone by itself. Nothing leaves your iPhone."
         case .preparing: "Apple Intelligence is still downloading. Once it's ready, Internet Binder reads your saves on this iPhone by itself."
         case .unsupported: "This device can't run Apple Intelligence. Add your own AI key below to have saves read."
@@ -347,6 +356,7 @@ struct SettingsScreen: View {
         let ai = s["ai"] as? [String: Any] ?? [:]
         aiOn = ai["on"] as? Bool ?? false
         preferKey = ai["preferKey"] as? Bool ?? false
+        autoFile = ai["autoFile"] as? Bool ?? false
         provider = ai["provider"] as? String ?? "anthropic"
         let m = ai["model"] as? String ?? ""
         aiModel = m.isEmpty ? Self.claudeModels[0].id : m

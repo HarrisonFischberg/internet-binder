@@ -116,13 +116,19 @@ export const DEFAULT_SETTINGS = {
   // publishes about it for link previews (src/shared/linkReader.js).
   links: { readShared: true },
   ai: {
-    // One switch for everything AI: instant save (the AI tidies the title and picks the
-    // collection at save time), "Fix with AI", and "Find products" for Instagram saves.
+    // One switch for everything AI: instant save (the AI tidies the title at save time; it picks the
+    // collection too only with autoFile), "Fix with AI", and "Find products" for Instagram saves.
     on: false,
     webLookup: false, // "Find products": also run the provider's web search for listings
     provider: 'anthropic', // anthropic | openai | custom
     effort: 'medium', // low | medium | high (Claude models)
     preferKey: false, // iPhone: new saves go to your provider instead of Apple Intelligence (provider.js prefersKey)
+    // AI files new saves: off, the sorter alone files each new save (categorizer.js, about 30 ms, on the
+    // device); the AI still reads what a save is and tidies its title. AI picks collections only when you
+    // ask (Fix with AI, Check with AI). On, the AI also files each new save after it's saved (filing.js
+    // autoFiles). QA, 2026-12-12: Claude Haiku was right first on 37.5% of 40 Review saves, the sorter
+    // 32.5%, at about 2.5 s a save against 30 ms; Apple's model 3 of 44 against the sorter's 14.
+    autoFile: false,
     baseUrl: '',
     model: '',
   },
