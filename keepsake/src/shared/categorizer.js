@@ -45,6 +45,14 @@ function topicWordsFor(collection) {
   return [];
 }
 
+// Switches for trying sorter ideas side by side (tools/qa/sorter-lab.mjs). Always empty in the app,
+// where the engine runs exactly as written; the lab sets one variant at a time.
+export const LAB = {};
+export function setSorterLab(options = {}) {
+  for (const k of Object.keys(LAB)) delete LAB[k];
+  Object.assign(LAB, options || {});
+}
+
 const FIELD_WEIGHTS = {
   title: 3,
   productType: 3, // the store's own "type" for the product (Shopify product type, WooCommerce category)
