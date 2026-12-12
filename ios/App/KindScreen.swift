@@ -301,6 +301,11 @@ extension LibraryModel {
             if aiRun?.stopping == true { break }
             let chunk = Array(ids[start..<min(start + 3, ids.count)])
             aiRun?.current = chunk
+            #if DEBUG
+            // UI tests: -fixHold <seconds> keeps each batch on screen so the progress screen can be tested.
+            let hold = UserDefaults.standard.double(forKey: "fixHold")
+            if hold > 0 { try? await Task.sleep(for: .seconds(hold)) }
+            #endif
             do {
                 let r = try await lib.fixWithAI(chunk)
                 changed += r.changed
@@ -308,7 +313,8 @@ extension LibraryModel {
                 filed += r.filed
                 logIds += r.logIds ?? []
                 if !r.error.isEmpty { error = r.error }
-                for id in chunk {
+                // A batch the provider failed on checked nothing: no ticks for it on the screen.
+                for id in chunk where r.error.isEmpty || r.changed > 0 {
                     let title = titles[id] ?? "A save"
                     if let f = r.filed.first(where: { $0.id == id }) {
                         aiRun?.note(WorkLine(id: id, text: "\(title) → \(f.collection)", symbol: "tray.and.arrow.down"))
