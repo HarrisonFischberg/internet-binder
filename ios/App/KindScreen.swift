@@ -268,13 +268,14 @@ extension LibraryModel {
     /// Fix with AI for any saves (one, a collection, a Lifestyle view, everything): your provider reads each
     /// again, a product from its picture and its shop page, and a save in Review is filed when it's sure.
     /// A few at a time, so the bar at the bottom can count and Stop works. One Undo takes back the whole run.
-    /// `screen` opens the progress screen (Fix everything). More than one save keeps going when you leave
-    /// the app (BackgroundWork); what iOS cuts off waits under "Finish fixing" on Home.
-    func fixWithAI(_ saves: [Save], screen: Bool = false) async {
+    /// More than one save opens the progress screen, wherever it was asked from (Home, a Lifestyle view, a
+    /// collection, Review), and keeps going when you leave the app (BackgroundWork); what iOS cuts off
+    /// waits under "Finish fixing" on Home. One save is over in a moment: the bar alone says so.
+    func fixWithAI(_ saves: [Save]) async {
         guard let lib = library, !saves.isEmpty, aiRun == nil else { return }
         aiRun = AIRun(done: 0, total: saves.count)
         workEnd = nil
-        if screen { workShowing = true }
+        if saves.count > 1 { workShowing = true }
         let titles = Dictionary(saves.map { ($0.id, $0.title) }, uniquingKeysWith: { a, _ in a })
         if saves.count > 1 {
             BackgroundWork.shared.begin("fix", title: "Fixing saves with AI", subtitle: "0 of \(saves.count)", total: saves.count) { [weak self] in
@@ -300,6 +301,11 @@ extension LibraryModel {
             if aiRun?.stopping == true { break }
             let chunk = Array(ids[start..<min(start + 3, ids.count)])
             aiRun?.current = chunk
+            #if DEBUG
+            // UI tests: -fixHold <seconds> keeps each batch on screen so the progress screen can be tested.
+            let hold = UserDefaults.standard.double(forKey: "fixHold")
+            if hold > 0 { try? await Task.sleep(for: .seconds(hold)) }
+            #endif
             do {
                 let r = try await lib.fixWithAI(chunk)
                 changed += r.changed
@@ -307,7 +313,8 @@ extension LibraryModel {
                 filed += r.filed
                 logIds += r.logIds ?? []
                 if !r.error.isEmpty { error = r.error }
-                for id in chunk {
+                // A batch the provider failed on checked nothing: no ticks for it on the screen.
+                for id in chunk where r.error.isEmpty || r.changed > 0 {
                     let title = titles[id] ?? "A save"
                     if let f = r.filed.first(where: { $0.id == id }) {
                         aiRun?.note(WorkLine(id: id, text: "\(title) → \(f.collection)", symbol: "tray.and.arrow.down"))
@@ -463,7 +470,7 @@ struct FinishFixingButton: View {
         if !saves.isEmpty {
             HStack(spacing: 4) {
                 Button("Finish fixing \(saves.count) \(saves.count == 1 ? "save" : "saves") with AI", systemImage: "sparkles") {
-                    Task { await model.fixWithAI(saves, screen: true) }
+                    Task { await model.fixWithAI(saves) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Button("Not now", systemImage: "xmark") { model.aiFixLeft = [] }
@@ -501,7 +508,8 @@ struct FixWithAIButton: View {
 }
 
 /// The bar at the bottom while Fix with AI works through saves (or iCloud takes its first copy): how far
-/// it got, and Stop. A run of more than one opens the progress screen when tapped.
+/// it got, and Stop. A run of more than one starts on the progress screen; this is what's left after
+/// "Work in background", and a tap opens the screen again.
 struct AIRunBar: View {
     @Environment(LibraryModel.self) private var model
     @Environment(\.ks) private var t
