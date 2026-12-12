@@ -5,8 +5,9 @@
 //   node tools/qa/sorter-lab.mjs [--variants base,idea,... | all | shortlist | round2] [--suites challenge,wide,warm,real]
 //        [--export <library export .json>]   adds the real suite: the scorecard on your own library
 //        [--since YYYY-MM-DD] [--json] [--verbose]
-//        --variants shortlist: base, each branch's recommended variant and the combos (SHORTLIST in sorter-variants.mjs);
+//        --variants shortlist: base, shipped, each branch's recommended variant and the combos (SHORTLIST in sorter-variants.mjs);
 //        all of them on a big export takes a long while
+//        base is the engine before SHIPPED (categorizer.js), shipped the engine as the app runs it, for before/after
 //
 // Suites
 //   challenge  34 synthetic cases, cold library (nothing learned)          tools/qa/fixtures

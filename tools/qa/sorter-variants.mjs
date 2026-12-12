@@ -299,7 +299,7 @@ Object.assign(VARIANTS, {
   'combo-a-nocal': combo('combo-a-nocal', comboA.filter(([l]) => l !== 'calibration-breadth')),
 });
 
-// What `--variants shortlist` runs: the engine as it ships, each branch's recommended variant, and the combos.
+// What `--variants shortlist` runs: the engine before and as it ships, each branch's recommended variant, and the combos.
 export const SHORTLIST = [
   'base', 'shipped',
   'vocab-best', 'text-mix-laugh', 'cooccur-groups1', 'hashtags-field-learn-cap-w2', 'ranking-fill-mix', 'weights-s15',
