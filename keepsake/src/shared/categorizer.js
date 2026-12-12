@@ -125,8 +125,12 @@ function labTopicWordsFor(collection, collections) {
 
 // The switches the app runs with: the lab's winner on the owner's own library (variant r2-nb-soft in
 // tools/qa/sorter-variants.mjs, 283 recent saves learned from 1,104: collections right 41.7 -> 42.6%,
-// wrong 17.6 -> 14.8%, the right collection in Review's first three tiles 45.5 -> 58.7%). Written out
-// here because the app doesn't load tools/; tests/sorter-shipped.test.mjs checks it still equals that variant.
+// wrong 17.6 -> 14.8%, the right collection in Review's first three tiles 45.5 -> 58.7%). Those numbers
+// were measured before three engine fixes that came with shipping it (a fresh move counts when nb gives
+// no pull, nb with one learned collection, everyday words compared as stems); the fresh-move fix changes
+// some answers on a heavily learned library, so re-run `--variants base,shipped --suites real` to confirm.
+// Written out here because the app doesn't load tools/; tests/sorter-shipped.test.mjs checks it still
+// equals that variant.
 //   vocab-best: the built-in topic vocabulary's additions (topic-vocab.js)
 //   stem, hashsplit, gloss, foreign: words as a caption says them ("cooking" is "cook"; restemPrefs
 //     rewrites a library learned before)

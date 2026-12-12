@@ -10,6 +10,9 @@ const VOCAB_ALL = { vocabAliases: true, vocabWords: true, vocabTrim: true, vocab
 export const VARIANTS = {
   base: {},
   shipped: SHIPPED,
+  // The shipped switches without the light stemmer, to check whether the stemmer (and the one-time rewrite
+  // of learned words it needs) earns its place on a real library.
+  'shipped-nostem': { ...SHIPPED, stem: false },
   // When to file and when to leave in Review (tools/qa/calibration-curve.mjs prints the trade-off).
   // A post filed on one word only, however many fields it shows in, waits in Review.
   'calibration-single': { calSingleWord: true },
@@ -301,7 +304,7 @@ Object.assign(VARIANTS, {
 
 // What `--variants shortlist` runs: the engine before and as it ships, each branch's recommended variant, and the combos.
 export const SHORTLIST = [
-  'base', 'shipped',
+  'base', 'shipped', 'shipped-nostem',
   'vocab-best', 'text-mix-laugh', 'cooccur-groups1', 'hashtags-field-learn-cap-w2', 'ranking-fill-mix', 'weights-s15',
   'calibration-breadth', 'calibration-single', 'nb-llr', 'learning-cap24-norm05', 'creator-strong', 'exemplars-tiles-veto',
   'combo-a', 'combo-b', 'combo-c', 'combo-d', 'combo-e', 'combo-all', 'combo-a-nocal',
@@ -325,7 +328,7 @@ Object.assign(VARIANTS, {
 for (const [label] of core) VARIANTS[`r2-nb-minus-${label.split('-')[0]}`] = combo(`r2-nb-minus-${label}`, [...core.filter(([l]) => l !== label), nb]);
 
 export const ROUND2 = [
-  'base', 'shipped', 'combo-a-nocal', 'combo-d',
+  'base', 'shipped', 'shipped-nostem', 'combo-a-nocal', 'combo-d',
   'r2-nb', 'r2-nb-soft', 'r2-nb-single', 'r2-learn', 'r2-nb-learn', 'r2-all',
   ...core.map(([label]) => `r2-nb-minus-${label.split('-')[0]}`),
 ];
