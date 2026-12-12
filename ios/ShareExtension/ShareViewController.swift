@@ -49,14 +49,15 @@ final class ShareViewController: UIViewController {
         }
         // From the first moment: if iOS takes the sheet away before Done, a notice still says what happened.
         state.retry = { [weak self] in
-            guard let self else { return }
+            // One save at a time: a second tap on Try again does nothing while the first is still going.
+            guard let self, !state.running else { return }
             let items = extensionContext?.inputItems as? [NSExtensionItem] ?? []
             state.phase = .saving
             state.keepNoticeReady()
             state.readingNote = nil
             state.readSkipped = false
             state.savingLabel = "Reading shared content"
-            Task { [state] in await state.save(items: items) }
+            state.capture = Task { [state] in await state.save(items: items) }
         }
         state.retry()
     }
@@ -177,6 +178,9 @@ final class ShareState {
     var note = ""
     var finish: () -> Void = {}
     var retry: () -> Void = {}
+    /// Reading and saving what was shared; Done waits on it if it's still going.
+    var capture: Task<Void, Never>?
+    private(set) var running = false
     var savingLabel = "Reading shared content"
     var errorMessage: String?
     private(set) var filing = false
@@ -184,6 +188,7 @@ final class ShareState {
     var canSkip: Bool { read != nil && read?.isCancelled == false }
     var readSkipped = false
     func skipRead() {
+        guard let read, !read.isCancelled else { return }
         readSkipped = true
         savingLabel = "Saving shared content"
         read?.cancel()
@@ -240,6 +245,8 @@ final class ShareState {
     }
 
     func save(items: [NSExtensionItem]) async {
+        running = true
+        defer { running = false }
         let shared = await SharedContent.read(from: items)
         ShareTrace.note(session, "read what was shared")
         do {
@@ -311,7 +318,9 @@ final class ShareState {
             ready = false
             phase = .saved
             ShareTrace.note(session, "saved")
-            // Show the committed save before waiting on optional notification work.
+            // It's in the library: from here the standby notice says so, before anything else is read or
+            // drawn. iOS has stopped the sheet for memory right after a save; the notice must not say "Not saved yet".
+            await pushNoticeBack()
             Haptic.saved()
             Haptic.readyFiled()
             destinations = (try? await library.destinations()) ?? []
@@ -425,13 +434,16 @@ final class ShareState {
         closing = true
         ShareTrace.note(session, "Undo")
         Task {
+            // The notice goes first: if iOS stops the sheet in between, a kept save with no notice is the
+            // safer end than "Saved to …" for a save that is gone.
+            await endNotice()
             do {
                 try await library.undoSave(save.id)
-                await endNotice()
                 Haptic.undo()
                 closeThen { [self] in await sendToICloud(save.id) }
             } catch {
                 closing = false
+                keepNoticeReady()
                 errorMessage = "Couldn’t undo this save. Try again."
                 Haptic.refused()
             }
@@ -453,29 +465,29 @@ final class ShareState {
         }
     }
 
+    /// Done: the save stays where it is now, and a notification says so (tap it to open the save).
+    /// The tap answers at once (a tap you feel, the sheet goes); the note, the sorter's lesson, the
+    /// notification and iCloud finish in the moment after, while iOS keeps the extension alive for them.
     func done() {
         guard !filing, !closing else { return }
-        if case .saving = phase { return }
         closing = true
         ShareTrace.note(session, "Done")
-        guard case .saved = phase, let save, let library else { finish(); return }
-        let note = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task {
-            do {
-                if !note.isEmpty { try await library.update(save.id, ["note": note]) }
-            } catch {
-                closing = false
-                errorMessage = "Couldn’t save your note. Try again or clear it to continue."
-                Haptic.refused()
-                return
-            }
-            Haptic.filed()
+        // Nothing was saved and nothing is on its way: just close.
+        if case .failed = phase { finish(); return }
+        if case .duplicate = phase { finish(); return }
+        Haptic.filed()
+        let note = note.trimmingCharacters(in: .whitespacesAndNewlines), capture = capture
+        closeThen { [self] in
+            // Done while it is still saving: let the save land first instead of dropping it.
+            await capture?.value
+            // The real notice comes next, so the standby one goes.
             await endNotice()
-            closeThen { [self] in
-                await SaveNotice.post(id: save.id, title: save.title, destination: destinationLabel)
-                try? await library.confirmFiling(save.id)
-                await sendToICloud(save.id)
-            }
+            guard case .saved = phase, let save, let library else { return }
+            if !note.isEmpty { try? await library.update(save.id, ["note": note]) }
+            await SaveNotice.post(id: save.id, title: save.title, destination: destinationLabel)
+            // Kept where it went: that's a choice the sorter learns from (a save you moved already taught it).
+            try? await library.confirmFiling(save.id)
+            await sendToICloud(save.id)
         }
     }
 
@@ -619,11 +631,12 @@ struct ShareCard: View {
                             noteFocused = true
                         }
                     }
-                    switch state.phase {
-                    case .saving: EmptyView()
-                    case .failed: Button("Close") { state.done() }.frame(maxWidth: .infinity, minHeight: 44)
-                    case .saved where !state.ready: ProgressView().frame(maxWidth: .infinity)
-                    default: PrimarySlab("Done", symbol: "checkmark") { state.done() }
+                    // Done is always there, so the sheet can always be closed; tapped while it is still
+                    // saving, the save finishes after the sheet has gone.
+                    if case .failed = state.phase {
+                        Button("Close") { state.done() }.frame(maxWidth: .infinity, minHeight: 44)
+                    } else {
+                        PrimarySlab("Done", symbol: "checkmark") { state.done() }
                     }
                 } }
             }
