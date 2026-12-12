@@ -21,11 +21,12 @@ public enum XPost {
         guard let requests = (try? await core.call("KeepsakeCore.xPost.xPostRequests", [url])) as? [[String: Any]] else { return nil }
         var bundle: [String: Any] = [:]
         for r in requests {
+            if Task.isCancelled { break }
             guard let key = r["key"] as? String, let s = r["url"] as? String, let u = URL(string: s) else { continue }
             var request = URLRequest(url: u, timeoutInterval: 10)
             request.httpShouldHandleCookies = false
             request.setValue("application/json", forHTTPHeaderField: "Accept")
-            guard let (status, body) = try? await transport.send(request), (200..<300).contains(status),
+            guard let (status, body) = try? await transport.send(request, limit: 2_000_000), (200..<300).contains(status),
                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any], !json.isEmpty else { continue }
             bundle[key] = json
             // The embed data has everything the oEmbed answer has, and more.

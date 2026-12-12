@@ -525,6 +525,9 @@ struct SaveDetailScreen: View {
             let ingredients = d?["ingredients"]?.array?.compactMap(\.string) ?? []
             if !ingredients.isEmpty {
                 card("Ingredients", drafted: isDrafted("ingredients")) {
+                    ProgressView(value: Double(checked.intersection(ingredients.indices).count), total: Double(ingredients.count))
+                        .tint(t.kind("recipe")).padding(.bottom, 8)
+                        .accessibilityLabel("Ingredients checked")
                     ForEach(Array(ingredients.enumerated()), id: \.offset) { i, line in
                         let on = checked.contains(i)
                         Button {
@@ -662,6 +665,7 @@ struct SaveDetailScreen: View {
             .padding(.bottom, 8)
             content()
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .ksSurface()
     }
@@ -736,6 +740,7 @@ struct SaveDetailScreen: View {
                 .accessibilityShowsLargeContentViewer()
                 .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 8)
                 .frame(maxWidth: .infinity)
+                .background(t.table)
         }
     }
 

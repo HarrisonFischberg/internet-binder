@@ -99,7 +99,7 @@ struct SaveCard: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(save.title).font(KSFont.name(compact ? .subheadline : .headline, t)).foregroundStyle(save.hasImage ? .white : t.ink)
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(shelf ? 3 : 2).fixedSize(horizontal: false, vertical: true)
                     .shadow(color: save.hasImage ? .black.opacity(0.4) : .clear, radius: 2, y: 1)
                 if !fact.isEmpty && !compact && !shelf {
                     Text(fact).font(KSFont.fact(t)).foregroundStyle(save.hasImage ? .white.opacity(0.88) : t.inkMuted).lineLimit(1)
