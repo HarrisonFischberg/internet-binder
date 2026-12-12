@@ -169,8 +169,10 @@
   globalThis.capture = (product, options) => KeepsakeCore.capture.saveCapture(store, product, options || {});
   // The share sheet's read while its tiles are on screen (shared/filing.js suggestHomes). examples: a few
   // titles you filed in each collection, read by Swift so the sheet never parses the whole library.
-  // Apple's model waits while the phone rests (Low Power Mode, hot), as for its other work.
-  globalThis.suggestHomes = (id, examples) => KeepsakeCore.filing.suggestHomes(store, id, { examples: examples || {}, deviceAllowed: !resting() });
+  // Only Claude on your key picks here: Apple's model put the right collection first on 3 of 44 saves
+  // (the sorter alone: 14; tools/qa/sheet-read.mjs --device, 2026-12-11), so it isn't asked, and without
+  // a key and Prefer my key the tiles stay as the sorter ordered them.
+  globalThis.suggestHomes = (id, examples) => KeepsakeCore.filing.suggestHomes(store, id, { examples: examples || {}, deviceAllowed: false });
 
   // Fills in key facts for saves stored without one (older rows). Run once when the library opens.
   globalThis.backfillFacts = () => {

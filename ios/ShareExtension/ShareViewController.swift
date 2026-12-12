@@ -339,8 +339,8 @@ final class ShareState {
         }
     }
 
-    /// While the tiles are on screen, AI reads where it goes: Claude Haiku on your key, or Apple's model
-    /// when Claude can't answer quickly. An answer before your tap puts its homes on the first tiles;
+    /// While the tiles are on screen, AI reads where it goes: Claude Haiku on your key, with Prefer
+    /// my key on (Apple's model isn't asked). An answer before your tap puts its homes on the first tiles;
     /// after a tap, Done or Undo it's dropped. It never files anything, so nothing changes without you.
     private func askAI(_ library: Library, id: String, likely: [String]) {
         let session = self.session

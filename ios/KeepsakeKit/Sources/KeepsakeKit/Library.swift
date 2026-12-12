@@ -363,8 +363,8 @@ public final class Library: @unchecked Sendable {
     }
 
     /// Asks AI which of your collections fits a save waiting in Review, while the share sheet's tiles are
-    /// on screen: Claude Haiku on your key first, Apple's model on this device when Claude can't answer
-    /// quickly. It never files the save; its answer is kept on the save for Review and the later tidy.
+    /// on screen: Claude Haiku on your key, with Prefer my key on (Apple's model isn't asked here: it picked
+    /// worse than the sorter). It never files the save; its answer is kept on the save for Review and the later tidy.
     /// nil when nothing could answer in time, AI is off, or the save already has a home.
     public func suggestHomes(for id: String) async -> HomeSuggestion? {
         guard (try? await prepare()) != nil else { return nil }
