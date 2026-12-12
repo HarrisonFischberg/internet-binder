@@ -213,7 +213,49 @@ function parseJsonBlock(s) {
       /* try next */
     }
   }
+  // Nearly JSON: a comma before the closing brace, a key without quotes, single quotes, a // note. The
+  // device's model writes these often (QA 2026-12-07: 78 of 115 filing answers), and each one used to
+  // be thrown away as "no usable answer".
+  for (const c of candidates) {
+    try {
+      return JSON.parse(repairJson(c));
+    } catch {
+      /* try next */
+    }
+  }
   return null;
+}
+
+// Rewrites the common slips into strict JSON without touching what is inside a string.
+export function repairJson(text) {
+  const s = String(text || '');
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'") {
+      // A whole string, copied as it is; a single-quoted one becomes double-quoted.
+      let j = i + 1;
+      let body = '';
+      while (j < s.length && s[j] !== ch) {
+        if (s[j] === '\\' && j + 1 < s.length) { body += s[j] + s[j + 1]; j += 2; continue; }
+        body += ch === "'" && s[j] === '"' ? '\\"' : s[j];
+        j++;
+      }
+      out += `"${ch === "'" ? body.replace(/\\'/g, "'") : body}"`;
+      i = j;
+    } else if (ch === '/' && s[i + 1] === '/') {
+      while (i < s.length && s[i] !== '\n') i++;
+    } else if (ch === ',') {
+      // A comma with nothing after it but the closing bracket.
+      const rest = s.slice(i + 1).match(/^(?:\s|\/\/[^\n]*\n?)*([\]}])/);
+      if (!rest) out += ch;
+    } else if (/[A-Za-z_$]/.test(ch) && /[{,]\s*$/.test(out)) {
+      // A bare word where a key belongs.
+      const m = s.slice(i).match(/^([A-Za-z_$][\w$]*)(\s*):/);
+      if (m) { out += `"${m[1]}"${m[2]}`; i += m[1].length + m[2].length - 1; } else out += ch;
+    } else out += ch;
+  }
+  return out;
 }
 
 // The first whole object or array from `start`: the device model sometimes adds a second one after it.
@@ -1030,8 +1072,9 @@ const PRODUCT_SYSTEM = `You identify the product in something a person saved to 
 Look at the image first: it shows the real product. The title, caption and description were written by whoever posted it and may be vague, promotional, about something else or simply wrong. Use them as hints only; when they disagree with the image, trust the image.
 SEARCH
 Then search the web to find this exact product's own page: the brand's site first, else a well-known shop. Read what that page says.
-Return ONLY JSON: {"name":"the product's real name, brand first","brand":"","model":"","category":"what it is, e.g. shower caddy","summary":"2-3 plain sentences in your own words: what it is, what it's for, what stands out","features":["short feature from the page"],"specs":[{"label":"Material","value":"Aluminium"}],"listing":{"url":"","retailer":"shop name","title":"the page's product name","price":number|null,"currency":"ISO code or empty","availability":"in_stock|out_of_stock|"},"confidence":0-1,"reason":"one short sentence on how you know what it is"}
+Return ONLY JSON: {"name":"the product's real name, brand first","brand":"","model":"","category":"what it is, e.g. shower caddy","summary":"2-3 plain sentences in your own words: what it is, what it's for, what stands out","features":["short feature from the page"],"specs":[{"label":"Material","value":"Aluminium"}],"listing":{"url":"","retailer":"shop name","title":"the page's product name","price":number|null,"currency":"ISO code or empty","availability":"in_stock|out_of_stock|"},"confidence":0-1,"reason":"one short sentence on how you know what it is","buyable":true|false}
 Rules:
+- buyable is false when this is not about a thing someone could buy: a place, a trip or a route, advice, a quote, a joke or meme, a dish or recipe, a list of links or tips, news, art shared to look at. Never make a product out of something that merely appears in the picture (clothes someone wears, an object in the background). When false, leave name, brand, model, features, specs and listing empty and say in reason what it is instead.
 - features, specs and listing come from pages you found; never invent them. The summary is yours and may use the image.
 - listing.url is the exact address of a page from your search results that sells or shows this same product; leave it empty when you found none or are not sure it is the same item.
 - name: no emoji, hashtags, "link in bio" or promo text.
@@ -1062,6 +1105,8 @@ function productAnswer(parsed, seen) {
     confidence: Math.max(0, Math.min(1, Number(parsed?.confidence) || 0)),
     reason: cut(parsed?.reason, 200),
     searched: !!seen,
+    // False only when the provider says so: this isn't a thing to buy (understand.js planProduct leaves it alone).
+    buyable: parsed?.buyable !== false && String(parsed?.buyable).toLowerCase() !== 'false',
   };
 }
 

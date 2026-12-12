@@ -38,6 +38,10 @@ struct WishListScreen: View {
     @Environment(\.ks) private var t
     @Environment(\.accessibilityReduceMotion) private var reduce
     @State private var list: WishList?
+    /// The list couldn't be read: said on the page with a way to try again, never a blank screen.
+    @State private var failed = false
+    @State private var loading = false
+    @State private var loadAgain = false
     /// Rows showing every store, not only the lowest.
     @State private var open: Set<String> = []
     @State private var confirming = false
@@ -57,7 +61,7 @@ struct WishListScreen: View {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack(alignment: .bottom, spacing: 12) {
                         ScreenHeader(title: "Wish List", subtitle: subtitle)
-                        if !rows.isEmpty { SwipePlayButton(title: "Wish List", ids: rows.map(\.id)) }
+                        if !rows.isEmpty { SwipePlayButton(title: SwipeSession.wishList, ids: rows.map(\.id)) }
                     }
                     if let list {
                         if rows.isEmpty {
@@ -83,6 +87,20 @@ struct WishListScreen: View {
                             }
                         }
                         if !list.hidden.isEmpty { hidden(list.hidden) }
+                    } else if failed {
+                        VStack(spacing: 14) {
+                            Text("Your Wish List couldn't be opened. Your saves are safe.")
+                                .font(.body).foregroundStyle(t.ink).multilineTextAlignment(.center)
+                            Button("Try again") { Task { await load() } }
+                                .buttonStyle(.bordered).frame(minHeight: 44)
+                        }
+                        .padding(.horizontal, 24).padding(.top, 60)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityIdentifier("wishList.failed")
+                    } else {
+                        ProgressView("Gathering your Wish List…").tint(t.accent).foregroundStyle(t.inkMuted)
+                            .frame(maxWidth: .infinity).padding(.top, 60)
+                            .accessibilityIdentifier("wishList.loading")
                     }
                 }
                 .padding(.horizontal, 18).padding(.bottom, 40)
@@ -206,8 +224,25 @@ struct WishListScreen: View {
     }
 
     private func load() async {
-        guard let lib = model.library, let next = try? await lib.wishList() else { return }
-        if next != list { list = next }
+        guard let lib = model.library else { return }
+        // One read at a time. While the one-time repair writes saves, every write says "saves changed";
+        // reads queued behind each other made the list wait out all of them. A change that arrives during
+        // a read is covered by one more read after it.
+        if loading { loadAgain = true; return }
+        loading = true
+        defer { loading = false }
+        repeat {
+            loadAgain = false
+            do {
+                let next = try await lib.wishList()
+                failed = false
+                if next != list { list = next }
+            } catch {
+                // What is already on screen stays; only a list that never arrived says so.
+                failed = list == nil
+                return
+            }
+        } while loadAgain
     }
 }
 

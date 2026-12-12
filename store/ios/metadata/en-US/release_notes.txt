@@ -1,5 +1,9 @@
-This update fixes bugs.
+Saving from other apps is quicker to file:
 
-- Two different Facebook videos, or two different Google Maps places, no longer count as the same save.
-- A workout goal you reached now shows the day you reached it in your own time zone.
-- Importing a backup keeps a workout goal even when its workout is a second copy of a link.
+- When Binder isn't sure where a save goes, the three choices now include the collection you used last. You often save a few things in a row to the same place, so it is one tap away.
+- Everyday words in a caption no longer send a post to Workouts or Recipes by mistake.
+
+A tidier Wish List:
+
+- Only real things to buy land on the Wish List. Posts about trips, food or ideas stay as posts.
+- Posts you took off the Wish List go back to being plain posts, in the collection they were in.

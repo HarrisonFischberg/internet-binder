@@ -9,6 +9,13 @@ struct SwipeSession: Codable, Equatable {
     struct Step: Codable, Equatable {
         let id: String
         let kept: Bool
+        /// Moved somewhere else rather than kept or trashed: the save as it was before (the fields a move
+        /// changes, as JSON), so Undo puts it back exactly.
+        var before: String?
+        /// Skipped: left as it is for now. It comes up again the next time you play.
+        var skipped: Bool?
+        /// Taken off the Wish List and left where it is (not something to buy).
+        var offList: Bool?
     }
     /// "Wish List", or the collection's name.
     var title: String
@@ -26,9 +33,14 @@ struct SwipeSession: Codable, Equatable {
     /// Which library this belongs to (UI tests open a fresh one each launch).
     var library = SwipeSession.libraryName
 
-    var trashed: Int { steps.count(where: { !$0.kept }) }
+    var trashed: Int { steps.count(where: { !$0.kept && $0.before == nil && $0.skipped != true && $0.offList != true }) }
+    var offList: Int { steps.count(where: { $0.offList == true }) }
+    var skipped: Int { steps.count(where: { $0.skipped == true }) }
+    var moved: Int { steps.count(where: { $0.before != nil }) }
     var total: Int { queue.count + steps.count }
 
+    /// The Wish List's run: a card moved out of it leaves the Wish List as well.
+    static let wishList = "Wish List"
     static var libraryName: String { ProcessInfo.processInfo.environment["KEEPSAKE_DB"] ?? "" }
     private static let key = "swipeSession"
     private static var keptKey: String { "swipeKept." + libraryName }
@@ -88,10 +100,92 @@ extension LibraryModel {
         }
     }
 
-    /// Takes back the last card: out of the Trash or off the kept list, and on top again.
+    /// Move to…: the card on top goes to another collection or Lifestyle view and leaves the run. It won't
+    /// come up in a later run either. Returns where it went, or nil when it couldn't be moved.
+    func swipeMove(_ id: String, to destination: String) async -> String? {
+        guard let library, swipe?.queue.contains(id) == true else { return nil }
+        // What a move changes, as it is now, for Undo.
+        let fields = ["kind", "details", "collectionId", "needsReview", "categorizationSource", "categorizationReason", "confidence", "previousCollections", "userFields"]
+        var before = "{}"
+        if let item = try? await library.core.call("store.getItem", [id]) as? [String: Any] {
+            let was = Dictionary(uniqueKeysWithValues: fields.map { ($0, item[$0] ?? NSNull()) })
+            if let data = try? JSONSerialization.data(withJSONObject: was) { before = String(decoding: data, as: UTF8.self) }
+        }
+        guard let name = try? await library.put([id], in: destination) else {
+            failed("Couldn't move it. Try again.")
+            return nil
+        }
+        // Moved out of a run of the Wish List: it leaves that list too (Hidden there has Put back).
+        if swipe?.title == SwipeSession.wishList { try? await library.setWishHidden([id], true) }
+        guard var s = swipe, let i = s.queue.firstIndex(of: id) else { return name }
+        s.queue.remove(at: i)
+        s.steps.append(.init(id: id, kept: false, before: before))
+        swipe = s
+        swipeKept.insert(id)
+        Haptic.dropped()
+        refresh()
+        dealsChanged += 1
+        return name
+    }
+
+    /// New collection…: made (or found, when one has that name), then the card goes in.
+    func swipeMove(_ id: String, toNew name: String) async -> String? {
+        let name = name.trimmingCharacters(in: .whitespaces)
+        guard let library, !name.isEmpty else { return nil }
+        guard let c = try? await library.createCollection(named: name) else {
+            failed("Couldn't make that collection. Try again.")
+            return nil
+        }
+        await loadDestinations()
+        collectionsChanged += 1
+        return await swipeMove(id, to: c.id)
+    }
+
+    /// Off the Wish List: for a save that isn't something to buy but belongs where it is. It stays in its
+    /// collection, leaves the Wish List (Hidden there has Put back) and the run moves on.
+    func swipeOffWishList(_ id: String) async -> Bool {
+        guard let library, swipe?.queue.contains(id) == true else { return false }
+        do { try await library.setWishHidden([id], true) } catch {
+            failed("Couldn't take it off the Wish List. Try again.")
+            return false
+        }
+        guard var s = swipe, let i = s.queue.firstIndex(of: id) else { return true }
+        s.queue.remove(at: i)
+        s.steps.append(.init(id: id, kept: false, offList: true))
+        swipe = s
+        swipeKept.insert(id)
+        Haptic.dropped()
+        dealsChanged += 1
+        return true
+    }
+
+    /// Skip: not now. The card leaves this run untouched and comes up again the next time you play.
+    func swipeSkip(_ id: String) {
+        guard var s = swipe, let i = s.queue.firstIndex(of: id) else { return }
+        s.queue.remove(at: i)
+        s.steps.append(.init(id: id, kept: false, skipped: true))
+        swipe = s
+        Haptic.pageTurned()
+    }
+
+    /// Takes back the last card: out of the Trash, off the kept list or back where it was moved from, and
+    /// on top again.
     func swipeUndo() async {
         guard let last = swipe?.steps.last else { return }
-        if !last.kept {
+        if last.skipped == true {
+            // Nothing happened to the save: it only comes back on top.
+        } else if last.offList == true {
+            do { try await library?.setWishHidden([last.id], false) } catch { return failed("Couldn't put it back. Try again.") }
+            swipeKept.remove(last.id)
+            dealsChanged += 1
+        } else if let before = last.before {
+            guard let library, let was = try? JSONSerialization.jsonObject(with: Data(before.utf8)) as? [String: Any] else { return }
+            do { _ = try await library.core.call("store.updateItem", [last.id, was, ["by": "undo"]]) } catch { return failed("Couldn't put it back. Try again.") }
+            if swipe?.title == SwipeSession.wishList { try? await library.setWishHidden([last.id], false) }
+            swipeKept.remove(last.id)
+            await reload()
+            dealsChanged += 1
+        } else if !last.kept {
             do { try await library?.restore([last.id]) } catch { return failed("Couldn't bring it back. Try again.") }
             await reload()
         }
@@ -174,6 +268,10 @@ struct SwipeScreen: View {
     /// The save Fix with AI is reading.
     @State private var fixing: String?
     @State private var editing: Save?
+    /// The card Move to is open for.
+    @State private var placing: Save?
+    /// The top card is on its way to another collection.
+    @State private var moving = false
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private enum Page: Hashable { case kept }
@@ -256,6 +354,12 @@ struct SwipeScreen: View {
             }
         }
         .sheet(item: $editing) { EditSaveSheet(save: $0) }
+        .sheet(item: $placing) { save in
+            SwipeMoveSheet(save: save, offWishList: session.title == SwipeSession.wishList ? { offWishList(save) } : nil) { destination, new in
+                move(save, to: destination, new: new)
+            }
+        }
+        .task { await model.loadDestinations() }
         // A run restored after iOS closed the app: nothing left of it (every save gone meanwhile) ends it.
         .task(id: model.loaded) {
             if model.loaded, cards.isEmpty, session.steps.isEmpty { model.swipe = nil }
@@ -287,7 +391,7 @@ struct SwipeScreen: View {
                 if abs(w) > far, abs(v.translation.width) > 40, (w > 0) == (v.translation.width > 0) { decide(save, keep: w > 0) }
                 else { withAnimation(KSMotion.or(KSMotion.settle, reduce: reduce)) { drag = .zero } }
             }
-        return SwipeCard(save: save, actions: actions(save), live: isTop)
+        return SwipeCard(save: save, actions: actions(save), shop: Self.shop(save), live: isTop)
             // The card underneath is there to look at only: VoiceOver and UI tests see the top one.
             .accessibilityHidden(!isTop)
             .overlay(alignment: .topLeading) { stamp("Keep", symbol: "checkmark", color: t.primary, on: t.onPrimary, tilt: -12, shown: isTop ? max(0, lean) : 0) }
@@ -295,8 +399,8 @@ struct SwipeScreen: View {
             .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
             .onTapGesture { if isTop { path.append(save) } }
             // Under the top card: a little smaller and dimmer, coming forward as the top one is pulled away.
-            .scaleEffect(isTop || reduce ? 1 : 0.94 + 0.06 * pull)
-            .opacity(isTop ? (gone ? 0 : 1) : 0.55 + 0.45 * pull)
+            .scaleEffect(isTop ? (moving && !reduce ? 0.8 : 1) : reduce ? 1 : 0.94 + 0.06 * pull)
+            .opacity(isTop ? (gone || moving ? 0 : 1) : 0.55 + 0.45 * pull)
             .offset(x: isTop && !gone ? drag.width : 0)
             .rotationEffect(.degrees(isTop && !reduce ? Double(drag.width / 24) : 0), anchor: .bottom)
             .gesture(isTop ? swipe : nil)
@@ -336,13 +440,73 @@ struct SwipeScreen: View {
                 .padding(.top, 8)
                 .opacity(1 - 0.6 * abs(lean))
             Spacer(minLength: 8)
+            round("Skip", symbol: "forward.end", size: 48, id: "swipe.skip") { skip(top) }
+                .disabled(moving)
+                .padding(.top, 8)
+                .opacity(1 - 0.6 * abs(lean))
+                .accessibilityHint("Leaves it for now. It comes up again the next time you play.")
+            Spacer(minLength: 8)
+            moveMenu(top)
+                .padding(.top, 8)
+                .opacity(1 - 0.6 * abs(lean))
+            Spacer(minLength: 8)
             round("Keep", symbol: "checkmark", size: 64, id: "swipe.keep", filled: true, grow: max(0, lean)) { decide(top, keep: true) }
                 .opacity(1 - 0.6 * max(0, -lean))
         }
-        .padding(.horizontal, 28)
+        .padding(.horizontal, 16)
         .disabled(leaving != nil)
         // The tick as the card passes the point where letting go decides.
         .onChange(of: armed) { _, now in if now != 0, leaving == nil { Haptic.detent() } }
+    }
+
+    /// Move: for a card that's in the wrong place. Opens the list of every collection and Lifestyle view.
+    private func moveMenu(_ top: Save) -> some View {
+        round("Move", symbol: "folder", size: 48, id: "swipe.move") { placing = top }
+            .disabled(moving)
+            .accessibilityLabel("Move to another collection")
+            .accessibilityHint("For a save that's in the wrong place. Undo puts it back.")
+    }
+
+    /// The card shrinks away while it's moved; `new` makes the collection first.
+    /// The card shrinks away, untouched.
+    private func skip(_ save: Save) {
+        guard !moving, leaving == nil else { return }
+        withAnimation(KSMotion.or(.easeIn(duration: 0.2), reduce: reduce)) { moving = true }
+        Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            model.swipeSkip(save.id)
+            moving = false
+            UIAccessibility.post(notification: .announcement, argument: "Skipped")
+        }
+    }
+
+    /// Not something to buy: off the Wish List, still in its collection.
+    private func offWishList(_ save: Save) {
+        guard !moving, leaving == nil else { return }
+        withAnimation(KSMotion.or(.easeIn(duration: 0.2), reduce: reduce)) { moving = true }
+        Task {
+            let done = await model.swipeOffWishList(save.id)
+            moving = false
+            guard done else { return }
+            let home = model.destinations.first { $0.value == save.collectionId }?.label
+            let said = home.map { "Off your Wish List. Still in \($0)." } ?? "Off your Wish List. Still in your library."
+            model.show(said)
+            UIAccessibility.post(notification: .announcement, argument: said)
+        }
+    }
+
+    private func move(_ save: Save, to destination: String, new: Bool = false) {
+        guard !moving, leaving == nil else { return }
+        withAnimation(KSMotion.or(.easeIn(duration: 0.2), reduce: reduce)) { moving = true }
+        Task {
+            let name = new ? await model.swipeMove(save.id, toNew: destination) : await model.swipeMove(save.id, to: destination)
+            moving = false
+            if let name {
+                let said = session.title == SwipeSession.wishList ? "Moved to \(name), and off your Wish List" : "Moved to \(name)"
+                model.show(said)
+                UIAccessibility.post(notification: .announcement, argument: said)
+            }
+        }
     }
 
     /// grow: how far the card leans this button's way (0 to 1): it swells with the card, and pops past its
@@ -414,6 +578,23 @@ struct SwipeScreen: View {
         return social ? nil : link
     }
 
+    /// Where a product's card goes to buy it, in one tap: the store page it has, else a web search for its name.
+    static func shop(_ save: Save) -> SwipeShop? {
+        guard save.kind == "product" else { return nil }
+        if let link = storePage(save), let url = URL(string: link) {
+            let named = [save.details?["shopName"]?.string, save.retailer, url.host()?.replacingOccurrences(of: "www.", with: "")]
+                .compactMap { $0 }.first { !$0.isEmpty }
+            return SwipeShop(title: named.map { "Open \($0)" } ?? "Open the store", symbol: "bag", url: url,
+                             hint: "Opens the product's page in your browser. This card is still here when you come back.")
+        }
+        // No store page (a post, say): the phone's own search, for the product's name.
+        let name = save.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, let query = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "x-web-search://?\(query)") else { return nil }
+        return SwipeShop(title: "Search the web", symbol: "magnifyingglass", url: url,
+                         hint: "Searches for this product's name in your browser. This card is still here when you come back.")
+    }
+
     /// The ways to put a card right, by what it is: the first two show on the card, the rest under More.
     private func actions(_ save: Save) -> [SwipeAction] {
         var list: [SwipeAction] = []
@@ -434,6 +615,10 @@ struct SwipeScreen: View {
             list.append(SwipeAction(id: "swipe.fix", title: "Fix with AI", symbol: "sparkles", busyTitle: "Fixing…",
                                     busy: fixing == save.id, disabled: busy || model.aiRun != nil,
                                     hint: "Your AI reads this save again and fills in what's missing or wrong. You can undo it.") { fix(save) })
+        }
+        if session.title == SwipeSession.wishList {
+            list.append(SwipeAction(id: "swipe.offList", title: "Take off the Wish List", symbol: "eye.slash", disabled: busy,
+                                    hint: "For something you don't plan to buy. It stays in its collection.") { offWishList(save) })
         }
         list.append(SwipeAction(id: "swipe.edit", title: "Edit title or note", symbol: "pencil", disabled: busy, hint: "") { editing = save })
         return list
@@ -473,13 +658,21 @@ private struct SwipeCard: View {
     let save: Save
     /// The ways to put this card right; none for the one waiting underneath.
     let actions: [SwipeAction]
+    /// The store to buy it from, for a product.
+    var shop: SwipeShop?
     /// The card on top. The one underneath is laid out the same, but only to look at.
     var live = true
+    @Environment(\.openURL) private var openURL
     @Environment(LibraryModel.self) private var model
     @Environment(\.ks) private var t
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    private var from: String { [save.retailer, save.host].compactMap { $0 }.first { !$0.isEmpty } ?? "" }
+    /// "Example Shop · In AI": where it came from, and the collection it's saved in.
+    private var from: String {
+        let site = [save.retailer, save.host].compactMap { $0 }.first { !$0.isEmpty }
+        let home = model.destinations.first { $0.value == save.collectionId }.map { "In \($0.label)" }
+        return [site, home].compactMap { $0 }.joined(separator: " · ")
+    }
     private var deal: String { model.dealLines[save.id] ?? "" }
 
     var body: some View {
@@ -503,6 +696,18 @@ private struct SwipeCard: View {
                 if let about = save.description, !about.isEmpty, !typeSize.isAccessibilitySize {
                     Text(about).font(.subheadline).foregroundStyle(t.inkMuted).lineLimit(3).padding(.top, 2)
                 }
+                if let shop {
+                    Button { openURL(shop.url) } label: {
+                        Label(shop.title, systemImage: shop.symbol)
+                            .font(.subheadline.weight(.semibold)).lineLimit(1)
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                    }
+                    .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).tint(t.accentForWhiteGlyph)
+                    .padding(.top, 8)
+                    .accessibilityHint(shop.hint)
+                    .accessibilityIdentifier(live ? "swipe.shop" : "")
+                    .accessibilityHidden(!live)
+                }
                 if !actions.isEmpty {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 10) { fixes(shown: 2) }
@@ -519,6 +724,14 @@ private struct SwipeCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .accessibilityIdentifier(live ? "swipe.card" : "")
     }
+}
+
+/// The button that opens a product's store page (or a search for it) from its card.
+struct SwipeShop {
+    let title: String
+    let symbol: String
+    let url: URL
+    let hint: String
 }
 
 /// One way to put a card right (Update from its page, Add URL, Fix with AI, Edit).
@@ -631,11 +844,140 @@ private struct SwipeKept: View {
 
     /// "Kept 5. Moved 3 to the Trash. 2 left."
     private var summary: String {
-        let k = kept.count, x = session.trashed
+        let k = kept.count, x = session.trashed, m = session.moved, later = session.skipped
         var parts: [String] = []
         if finished || k > 0 { parts.append("Kept \(k).") }
+        if m > 0 { parts.append("Moved \(m) somewhere else.") }
         if x > 0 { parts.append("Moved \(x) to the Trash.") }
+        if session.offList > 0 { parts.append("Took \(session.offList) off the Wish List.") }
+        if later > 0 { parts.append("Skipped \(later) for next time.") }
         if left > 0 { parts.append("\(left) left.") }
         return parts.joined(separator: " ")
+    }
+}
+
+/// Move to: every collection (A to Z, with search), a field to name a new one, and the Lifestyle views.
+private struct SwipeMoveSheet: View {
+    let save: Save
+    /// In a run of the Wish List: takes the save off that list and leaves it where it is.
+    var offWishList: (() -> Void)?
+    /// Where it goes: a destination's value, or the name of a collection to make first.
+    let move: (_ destination: String, _ new: Bool) -> Void
+    @Environment(LibraryModel.self) private var model
+    @Environment(\.ks) private var t
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var newName = ""
+
+    private var collections: [Destination] {
+        model.destinations.filter { $0.group == "collection" }
+            .sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
+    }
+    private var lifestyle: [Destination] { model.destinations.filter { $0.group != "collection" } }
+    private func matching(_ list: [Destination]) -> [Destination] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        return q.isEmpty ? list : list.filter { $0.label.localizedCaseInsensitiveContains(q) }
+    }
+    /// The collection it's in now.
+    private var here: String? { model.destinations.first { $0.value == save.collectionId }?.label }
+    /// The Lifestyle view it's in, for a save that isn't in a collection (a recipe, a place…).
+    private var kindHome: String? { model.destinations.first { $0.value == "kind:\(save.kind)" }?.label }
+    private func isHere(_ d: Destination) -> Bool { d.value == save.collectionId || d.value == "kind:\(save.kind)" }
+
+    var body: some View {
+        let found = matching(collections), kinds = matching(lifestyle)
+        NavigationStack {
+            List {
+                // First of all: where it is now, so you can tell at a glance whether it already has a home.
+                if query.isEmpty {
+                    Section {
+                        Label {
+                            Text(here ?? kindHome ?? "Not in a collection yet").font(.headline).foregroundStyle(t.ink)
+                        } icon: {
+                            Image(systemName: here == nil && kindHome == nil ? "tray" : "folder.fill").foregroundStyle(t.ink)
+                        }
+                        .frame(minHeight: 30)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("Saved in \(here ?? kindHome ?? "no collection yet")")
+                        .accessibilityIdentifier("swipe.savedIn")
+                        if let offWishList {
+                            Button(here.map { "Take off the Wish List, keep in \($0)" } ?? "Take off the Wish List", systemImage: "eye.slash") {
+                                dismiss()
+                                offWishList()
+                            }
+                            .accessibilityIdentifier("swipe.offListRow")
+                        }
+                    } header: {
+                        Text("Saved in")
+                    } footer: {
+                        if offWishList != nil { Text("Take it off for something you don't plan to buy. It stays where it is.") }
+                    }
+                }
+                if query.isEmpty {
+                    Section("New collection") {
+                        HStack(spacing: 12) {
+                            TextField("Name", text: $newName)
+                                .submitLabel(.done)
+                                .onSubmit(create)
+                                .accessibilityIdentifier("swipe.newCollection")
+                            Button("Create", action: create)
+                                .font(.body.weight(.semibold))
+                                .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                        .frame(minHeight: 44)
+                    }
+                }
+                if !found.isEmpty {
+                    Section(query.isEmpty ? "Your collections (\(collections.count))" : "Collections") {
+                        ForEach(found) { row($0) }
+                    }
+                }
+                if !kinds.isEmpty {
+                    Section("Lifestyle") { ForEach(kinds) { row($0) } }
+                }
+                if found.isEmpty && kinds.isEmpty {
+                    Section {
+                        Button("Create \u{201C}\(query.trimmingCharacters(in: .whitespaces))\u{201D}", systemImage: "plus") {
+                            dismiss()
+                            move(query, true)
+                        }
+                    } footer: {
+                        Text("No collection has that name yet.")
+                    }
+                }
+            }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search collections")
+            .navigationTitle("Move to")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+        }
+        .tint(t.ink)
+        .presentationDetents([.large])
+        // Collections made or synced since the app opened are here too.
+        .task { await model.loadDestinations() }
+    }
+
+    private func row(_ d: Destination) -> some View {
+        Button {
+            dismiss()
+            move(d.value, false)
+        } label: {
+            HStack {
+                Text(d.label).foregroundStyle(t.ink)
+                Spacer(minLength: 8)
+                if isHere(d) { Text("It's here now").font(.footnote).foregroundStyle(t.inkMuted) }
+            }
+            .frame(minHeight: 30)
+            .contentShape(Rectangle())
+        }
+        .disabled(isHere(d))
+        .accessibilityIdentifier("swipe.moveRow")
+    }
+
+    private func create() {
+        let name = newName.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return }
+        dismiss()
+        move(name, true)
     }
 }

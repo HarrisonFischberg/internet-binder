@@ -62,3 +62,18 @@ test('when not every collection fits in what the device model reads, its pick go
   assert.match(r.uncertainty, /collections/);
   setLocalModel(null);
 });
+
+test('an answer that is nearly JSON (trailing comma, bare keys, single quotes) is read, not thrown away', async () => {
+  const cols = [{ id: 'a', name: 'Food' }, { id: 'b', name: 'Guitar' }];
+  for (const reply of [
+    '{"type":"link","topic":"guitar","collection":"c2","evidence":["pentatonic licks",],"needsReview":false,}',
+    "{type: 'link', topic: 'guitar', collection: 'c2', evidence: ['pentatonic licks'], needsReview: false}",
+    '```json\n{"type":"link", // a post\n "topic":"guitar","collection":"c2","evidence":["pentatonic licks, with a } in it"],"needsReview":false}\n```',
+  ]) {
+    setLocalModel({ ready: () => true, respond: async () => reply });
+    const r = await fileWithAI({ title: 'Guitar lesson', caption: 'pentatonic licks, with a } in it' }, cols, { ai: { on: true, provider: 'apple' } }, '');
+    assert.equal(r.collectionId, 'b', reply);
+    assert.equal(r.evidence.length, 1);
+  }
+  setLocalModel(null);
+});
