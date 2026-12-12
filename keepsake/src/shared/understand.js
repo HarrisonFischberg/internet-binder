@@ -35,7 +35,7 @@
 
 import { uid, nowIso, decodeEntities, parsePrice, prettyRetailer, hostnameOf, formatPrice } from './util.js';
 import { isSocialHost } from './categorizer.js';
-import { guessTopics } from './topics.js';
+import { hasTopic } from './topics.js';
 import { mentionsFood, isWorkoutPost, kindOf, kindInfo, hasOwnView, kindChangePatch, sanitizeDetails, genericTitle, isPostSave, recipeFromSchema, placeFromSchema, titleSite } from './kinds.js';
 import { fillMissing } from './lookups.js';
 import { understandWithAI, understandProductWithAI, understandTitleWithAI, findRecipeWithAI, readRecipePageWithAI, supportsWebLookup, keyFor, aiAvailable } from '../ai/provider.js';
@@ -764,7 +764,18 @@ export function planLinkedProduct(item, url, page = null, { ai = null, rewrite =
 // a collection (collections are for shopping), or a post the first read says is one thing to buy.
 // A post about AI or code (by its own words) is about a topic: not one thing to buy, a dish or a workout,
 // whatever the model says ("a recipe for an AI agent", "training a model", "10 Claude plugins").
-const techTopic = (text) => guessTopics({ description: text }).some((t) => t === 'AI' || t === 'Programming');
+// Remembered by text: lists ask this of the same posts each time they are drawn (the Wish List, of every
+// post in a collection), and the answer only depends on the words.
+const techTopics = new Map();
+const techTopic = (text) => {
+  let tech = techTopics.get(text);
+  if (tech === undefined) {
+    if (techTopics.size >= 2000) techTopics.clear();
+    tech = hasTopic({ description: text }, ['AI', 'Programming']);
+    techTopics.set(text, tech);
+  }
+  return tech;
+};
 const textOf = (item) => `${item.title || ''}\n${item.instagram?.caption || ''}\n${item.description || ''}`;
 export function isShopping(item, ai = null) {
   const kind = kindOf(item);

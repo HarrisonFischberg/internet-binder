@@ -519,6 +519,9 @@ export function createStore(kv, db = memoryRecordBackend()) {
     const old = await kvGet('aiLog', null);
     if (Array.isArray(old)) await putAiLog(old.slice(-AI_LOG_MAX));
     if (old !== null) await db.remove('kv', ['aiLog']);
+    // The log can't be over its limit while the whole store holds fewer records than that: reading every
+    // entry to find out (thousands, each with a save's before and after) was most of what a start read.
+    if ((await db.count('kv')) <= AI_LOG_MAX) return;
     const records = await aiLogRecords();
     if (records.length > AI_LOG_MAX) await db.remove('kv', records.slice(0, records.length - AI_LOG_MAX).map((r) => r.key));
   }

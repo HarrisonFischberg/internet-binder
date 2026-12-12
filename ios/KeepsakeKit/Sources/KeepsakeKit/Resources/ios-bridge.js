@@ -181,8 +181,11 @@
     const key = 'keepsake_ios_wish_stamps';
     if ((await store.backend.get([key]))[key]) return 0;
     // An empty library (a new install before iCloud has brought the saves) waits for the next launch.
-    if (!(await store.getItems()).length) return 0;
-    const n = await K.wishlist.undoWishStamps(store);
+    // Asked of the list without pictures: reading every save whole, twice, took over a second on a
+    // library of 1,500 and held all its pictures in memory.
+    const items = listItems();
+    if (!items.length) return 0;
+    const n = await K.wishlist.undoWishStamps(store, items);
     await store.backend.set({ [key]: new Date().toISOString() });
     return n;
   };
@@ -206,6 +209,9 @@
     checkedAt: summary.checkedAt, old: summary.old,
   });
   const placeUndo = new Map();
+  // Each listed save's text as search reads it, kept while the save is unchanged (listItems hands out the
+  // same objects until a save is written), so a keystroke searches without preparing every save again.
+  const searchText = new WeakMap();
   globalThis.views = {
     // Review: saves that need a collection and aren't bought (dashboard.js: needsCollection && isActive).
     async review() {
@@ -258,7 +264,7 @@
       const scope = Array.isArray(within) ? new Set(within) : null;
       const [items, cols] = [scope ? listItems().filter((i) => scope.has(i.id)) : listItems(), await store.getCollections()];
       const names = new Map(cols.map((c) => [c.id, c.name]));
-      const r = K.search.searchItems(items, query, (i) => names.get(i.collectionId) || '');
+      const r = K.search.searchItems(items, query, (i) => names.get(i.collectionId) || '', searchText);
       return { items: r.results.map((x) => withFact(x.item)), query: r.query, corrected: r.corrected };
     },
     // Places: ready ones by state then city (dashboard.js renderPlaceList); the rest wait in Places review.
@@ -708,13 +714,15 @@
       const [settings, secret, cols] = [await store.getSettings(), await store.getSecret('aiApiKey'), await store.getCollections()];
       const names = new Map(cols.map((c) => [c.id, c.name]));
       const items = listItems();
+      // Decided once per save: the rows and Check all both start from what's on the list.
+      const on = items.filter(K.wishlist.onWishList);
       const row = ({ item, summary }) => wishRow(item, summary, names);
       return {
-        rows: K.wishlist.wishList(items).map(row),
+        rows: K.wishlist.wishList(on).map(row),
         hidden: items.filter(K.wishlist.hiddenFromWishList).map(withFact),
         keyReady: !!K.provider.usableKey(settings, secret),
         searchReady: K.provider.supportsWebLookup(settings),
-        toCheck: K.wishlist.dealsToCheck(items).map((i) => i.id),
+        toCheck: K.wishlist.dealsToCheck(on).map((i) => i.id),
         // Dollars one lookup probably costs on your key (null when the model's price isn't known), and
         // this month's lookups on this device with what they cost.
         estimateEach: K.provider.lookupEstimate(settings),
