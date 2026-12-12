@@ -78,6 +78,9 @@ const NAME_FIELDS = new Set(['title', 'productType', 'schemaCategory', 'breadcru
 const ROOT_CRUMBS = /^(home|homepage|home page|shop|shop all|store|all|all products|products|catalog|catalogue|collections|new|sale|en|us|en-us)$/i;
 const KW_WEIGHT = { strong: 3, regular: 1, user: 5, name: 3 };
 const MAX_LEARNED_WEIGHT = 6;
+// The numeric knobs, as the lab may set them (LAB is empty in the app, so these are the constants).
+const maxLearned = () => LAB.maxLearnedWeight ?? MAX_LEARNED_WEIGHT;
+const lesson = () => (LAB.lesson ? { ...LESSON, ...LAB.lesson } : LESSON);
 const BUILT_IN_KINDS = new Set(['strong', 'regular', 'name', 'topic']);
 
 // --- text helpers ------------------------------------------------------------
@@ -353,7 +356,7 @@ const everyday = (w) => COMMON_WORDS.has(w) || w.includes("'");
 const learnable = (t) => t.length >= 3 && !everyday(t) && !t.split(' ').every(everyday);
 
 const CAPTION_TERMS = 12;
-export function salientTerms(product, max = 12) {
+export function salientTerms(product, max = LAB.titleTerms ?? 12) {
   const title = product?.title || '';
   const toks = tokenize(title).map(stem).filter((t) => t.length >= 3 && !everyday(t));
   const terms = [];
@@ -372,7 +375,7 @@ export function salientTerms(product, max = 12) {
     }
   }
   const alt = tokenize(product?.imageAlt || '').map(stem).filter((t) => t.length >= 4 && !seen.has(t));
-  for (const t of alt.slice(0, 3)) {
+  for (const t of alt.slice(0, LAB.altTerms ?? 3)) {
     seen.add(t);
     terms.push(t);
   }
@@ -383,11 +386,11 @@ export function salientTerms(product, max = 12) {
   // A post's caption says more than its first line (the title): its first few telling words are learned
   // too, so one move teaches enough for the next post like it to be recognised.
   const body = [];
-  for (const t of tokenize(String(product?.instagram?.caption || '').slice(0, 600)).map(stem)) {
-    if (body.length >= CAPTION_TERMS) break;
+  for (const t of tokenize(String(product?.instagram?.caption || '').slice(0, LAB.captionChars ?? 600)).map(stem)) {
+    if (body.length >= (LAB.captionTerms ?? CAPTION_TERMS)) break;
     if (t.length >= 4 && !everyday(t) && !seen.has(t) && !body.includes(t)) body.push(t);
   }
-  return [...terms.slice(0, max), ...[...new Set(tags)].slice(0, 8), ...body, ...(who ? [who] : [])];
+  return [...terms.slice(0, max), ...[...new Set(tags)].slice(0, LAB.tagTerms ?? 8), ...body, ...(who ? [who] : [])];
 }
 
 // --- scoring ---------------------------------------------------------------------
@@ -440,7 +443,7 @@ function taughtElsewhere(matched, candidateId, learned) {
     const e = learned[key];
     if (!e) return false;
     const mine = (candidateId && e[candidateId]) || 0;
-    return Object.entries(e).some(([id, w]) => id !== candidateId && w >= LESSON.light && w > mine);
+    return Object.entries(e).some(([id, w]) => id !== candidateId && w >= lesson().light && w > mine);
   };
   return claimed(stems.join(' ')) || (stems.length > 1 && stems.every(claimed));
 }
@@ -453,11 +456,12 @@ function collectMatches(candidate, candidateIndex, fields, prefs, recent = new M
     const w = learnedWeight((prefs?.learnedKeywords || {})[g], candidate.id);
     const last = recent.get(g);
     if (!last || !(w > 0)) return w;
-    if (last.to === candidate.id) return w + RECENT_WEIGHT * last.fresh;
+    if (last.to === candidate.id) return w + (LAB.recentWeight ?? RECENT_WEIGHT) * last.fresh;
     // Only the collection you moved it out of is held back; the others keep what they learned.
     return last.from === candidate.id ? w * (1 - last.fresh) : w;
   };
   const learnedWords = prefs?.learnedKeywords || {};
+  const KW = LAB.kwWeight ? { ...KW_WEIGHT, ...LAB.kwWeight } : KW_WEIGHT;
   const hasLearned = Object.keys(learnedWords).length > 0;
   const add = (field, keyword, matched, weight, kind) => {
     // Built-in words give way to what you've taught it; your own keywords never do.
@@ -475,15 +479,15 @@ function collectMatches(candidate, candidateIndex, fields, prefs, recent = new M
     }
     for (const kw of candidate.strong) {
       const m = matchKeyword(kw, text);
-      if (m) add(field, kw, m, KW_WEIGHT.strong, candidate.topic?.has(kw) ? 'topic' : 'strong');
+      if (m) add(field, kw, m, KW.strong, candidate.topic?.has(kw) ? 'topic' : 'strong');
     }
     for (const kw of candidate.regular) {
       const m = matchKeyword(kw, text);
-      if (m) add(field, kw, m, KW_WEIGHT.regular, 'regular');
+      if (m) add(field, kw, m, KW.regular, 'regular');
     }
     for (const kw of candidate.user) {
       const m = matchKeyword(kw, text);
-      if (m) add(field, kw, m, KW_WEIGHT.user, 'user');
+      if (m) add(field, kw, m, KW.user, 'user');
     }
     // Collection name / alias tokens appearing in the text ("Lamps" vs "table lamp").
     // Only in fields that say what the product is: names like "Home", "Body" or
@@ -492,7 +496,7 @@ function collectMatches(candidate, candidateIndex, fields, prefs, recent = new M
       const textStems = new Set(tokenize(text).map(stem));
       for (const nt of candidate.nameTokens) {
         const parts = nt.split(' ');
-        if (parts.every((p) => textStems.has(p))) add(field, nt, nt, KW_WEIGHT.name * Math.min(2, parts.length), 'name');
+        if (parts.every((p) => textStems.has(p))) add(field, nt, nt, KW.name * Math.min(2, parts.length), 'name');
       }
     }
     // Learned keyword → collection weights (from the user's corrections)
@@ -538,6 +542,7 @@ export function classify(product, context = {}) {
   const threshold = Number.isFinite(Number(prefs.confidenceThreshold)) ? Number(prefs.confidenceThreshold) : 0.6;
 
   const fields = fieldsOf(product);
+  const FW = LAB.fieldWeights ? { ...FIELD_WEIGHTS, ...LAB.fieldWeights } : FIELD_WEIGHTS;
   const candidates = buildCandidates(collections, prefs, settings);
 
   // 1. Instagram collection name that matches an existing collection => direct hit.
@@ -589,7 +594,7 @@ export function classify(product, context = {}) {
     const key = `${m.candidateIndex}|${m.field}|${m.keyword}`;
     if (seen.has(key)) return;
     seen.add(key);
-    const fw = FIELD_WEIGHTS[m.field] || 1;
+    const fw = FW[m.field] || 1;
     scores[m.candidateIndex] += fw * m.weight;
     if (m.kind === 'user') userScores[m.candidateIndex] += fw * m.weight;
     if (m.kind === 'topic') topicHits[m.candidateIndex].add(m.keyword);
@@ -659,11 +664,11 @@ export function classify(product, context = {}) {
   // A runner-up only drags confidence down fully when it also has identity
   // evidence. Words that merely show up in a description ("wrench", "print")
   // count for much less when the winner is clearly named in the title or type.
-  const rivalry = ranked.slice(1).reduce((max, r) => Math.max(max, r.score * (r.identified || !top.identified ? 0.5 : 0.15)), 0);
-  let confidence = (top.score - rivalry) / (top.score + 3);
+  const rivalry = ranked.slice(1).reduce((max, r) => Math.max(max, r.score * (r.identified || !top.identified ? (LAB.rivalIdentified ?? 0.5) : (LAB.rivalUnidentified ?? 0.15))), 0);
+  let confidence = (top.score - rivalry) / (top.score + (LAB.confidenceK ?? 3));
   confidence = Math.max(0, Math.min(0.98, confidence));
   // A single low-weight regular keyword should never look confident.
-  if (top.score < 3) confidence = Math.min(confidence, 0.35);
+  if (top.score < (LAB.minScore ?? 3)) confidence = Math.min(confidence, 0.35);
   // A collection's keywords are the user's own words: when one matched the winner, trust it.
   if (top.userScore > 0) confidence = Math.max(confidence, 0.85);
   // A collection named for a topic ("AI", "Food") is your own word too: three different phrases of that
@@ -683,7 +688,7 @@ export function classify(product, context = {}) {
     const words = new Set(mine.filter(single).map((m) => m.keyword));
     const leading = mine.some((m) => single(m) && (m.field === 'title' || m.field === 'creator' || m.kind !== 'learned'));
     const who = (prefs.learnedKeywords || {})[fields.creator];
-    const account = !!who && top.cand.id && who[top.cand.id] >= 2 * LESSON.light && learnedWeight(who, top.cand.id) >= 0.75 * who[top.cand.id];
+    const account = !!who && top.cand.id && who[top.cand.id] >= 2 * lesson().light && learnedWeight(who, top.cand.id) >= 0.75 * who[top.cand.id];
     const named = account || mine.some((m) => m.kind === 'strong' || m.kind === 'name' || m.field === 'instagramCollection');
     if (!named && (words.size < 2 || !leading)) confidence = Math.min(confidence, threshold - 0.05);
     // An account you always file in one place is as good as your own keyword, when nothing else argues.
@@ -741,7 +746,7 @@ function learnedWeight(entry, collectionId) {
   const w = entry && entry[collectionId];
   if (!(w > 0)) return 0;
   const total = Object.values(entry).reduce((sum, v) => sum + (v > 0 ? v : 0), 0);
-  return Math.min(MAX_LEARNED_WEIGHT, w) * (w / total);
+  return Math.min(maxLearned(), w) * (w / total);
 }
 
 // Your latest moves count for more than old habits. A save "like one you just moved" shares at least two
@@ -763,7 +768,7 @@ export function recentLessons(prefs, now = Date.now(), has = () => true) {
     if (!c || !c.to || !Array.isArray(c.terms)) continue;
     const then = Date.parse(c.at);
     if (Number.isNaN(then)) continue;
-    const fresh = 0.5 ** (Math.max(0, at - then) / (RECENT_HALF_LIFE_DAYS * 864e5));
+    const fresh = 0.5 ** (Math.max(0, at - then) / ((LAB.recentHalfLifeDays ?? RECENT_HALF_LIFE_DAYS) * 864e5));
     if (fresh < 0.05) continue;
     const shared = c.terms.filter((t) => typeof t === 'string' && has(t));
     if (shared.length < 2) continue;
@@ -810,10 +815,11 @@ function copyForLearning(prefs) {
 // One lesson, written into `next` (a copy learnFromCorrection or learnFromSaves made).
 function teach(next, product, fromId, toId, options) {
   const terms = salientTerms(product);
-  const inc = LESSON[options.confirm ? 'confirm' : options.strong ? 'strong' : 'light'];
+  const L = lesson();
+  const inc = L[options.confirm ? 'confirm' : options.strong ? 'strong' : 'light'];
   for (const term of terms) {
     const entry = { ...(next.learnedKeywords[term] || {}) };
-    entry[toId] = Math.min(MAX_LEARNED_WEIGHT, (entry[toId] || 0) + inc);
+    entry[toId] = Math.min(maxLearned(), (entry[toId] || 0) + inc);
     if (fromId && fromId !== toId && entry[fromId]) entry[fromId] = Math.max(0, entry[fromId] - 0.5 * inc);
     for (const k of Object.keys(entry)) if (!entry[k]) delete entry[k];
     next.learnedKeywords[term] = entry;
@@ -822,7 +828,7 @@ function teach(next, product, fromId, toId, options) {
   if (host && !isSocialHost(host)) {
     const hp = { ...(next.retailerPrefs[host] || {}) };
     // One save from a shop is one save from it, however sure you were about its words.
-    const shop = options.confirm ? LESSON.confirm : LESSON.light;
+    const shop = options.confirm ? L.confirm : L.light;
     hp[toId] = (hp[toId] || 0) + shop;
     if (fromId && fromId !== toId && hp[fromId]) hp[fromId] = Math.max(0, hp[fromId] - 0.5 * shop);
     for (const k of Object.keys(hp)) if (!hp[k]) delete hp[k];
@@ -840,7 +846,7 @@ export function learnFromSaves(saves, prefs) {
   const next = copyForLearning(prefs);
   for (const s of saves || []) {
     if (s?.collectionId && s.title) teach(next, s, null, s.collectionId, { confirm: true });
-    if (s?.title && isSocialPost(s) && (LEARNED_KINDS.has(s.kind) || s.kind === 'link')) teachKind(next, s, null, s.kind, LESSON.confirm);
+    if (s?.title && isSocialPost(s) && (LEARNED_KINDS.has(s.kind) || s.kind === 'link')) teachKind(next, s, null, s.kind, lesson().confirm);
   }
   return next;
 }
@@ -863,7 +869,7 @@ const kindShare = (entry, kind) => (entry[kind] > 0 ? entry[kind] / Object.value
 function teachKind(next, product, fromKind, toKind, inc) {
   for (const term of salientTerms(product)) {
     const entry = { ...(next.learnedKinds[term] || {}) };
-    entry[toKind] = Math.min(MAX_LEARNED_WEIGHT, (entry[toKind] || 0) + inc);
+    entry[toKind] = Math.min(maxLearned(), (entry[toKind] || 0) + inc);
     if (fromKind && fromKind !== toKind && entry[fromKind]) entry[fromKind] = Math.max(0, entry[fromKind] - 0.5 * inc);
     for (const k of Object.keys(entry)) if (!entry[k]) delete entry[k];
     next.learnedKinds[term] = entry;
@@ -873,7 +879,7 @@ function teachKind(next, product, fromKind, toKind, inc) {
 // You changed a social post's kind (a link to a Workout, a Workout back to a link): a clear lesson.
 export function learnKindFromCorrection(product, fromKind, toKind, prefs) {
   const next = copyForLearning(prefs);
-  if (isSocialPost(product) && (LEARNED_KINDS.has(toKind) || toKind === 'link')) teachKind(next, product, fromKind, toKind, LESSON.strong);
+  if (isSocialPost(product) && (LEARNED_KINDS.has(toKind) || toKind === 'link')) teachKind(next, product, fromKind, toKind, lesson().strong);
   return next;
 }
 
@@ -915,7 +921,7 @@ export function forgetCollection(prefs, collectionId, replacementId = null) {
   for (const [term, entry] of Object.entries(next.learnedKeywords || {})) {
     const e = { ...entry };
     if (e[collectionId]) {
-      if (replacementId) e[replacementId] = Math.min(MAX_LEARNED_WEIGHT, (e[replacementId] || 0) + e[collectionId]);
+      if (replacementId) e[replacementId] = Math.min(maxLearned(), (e[replacementId] || 0) + e[collectionId]);
       delete e[collectionId];
     }
     if (Object.keys(e).length) lk[term] = e;

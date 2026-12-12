@@ -54,15 +54,16 @@ async function runCase(c, t, verbose) {
   if (verbose && !ok) console.log(`    ✗ ${c.id} → ${o.review ? 'Review' : o.collection || `kind:${o.kind}`} want ${JSON.stringify(c.expected.accept)}`);
 }
 
-async function suiteCases(cases, verbose) {
+export async function suiteCases(cases, verbose) {
   const t = tally();
   for (const c of cases) await runCase(c, t, verbose);
   return t;
 }
 
 // Five folds of the wide set: each fold scored by a sorter that learned from the other four.
-const foldOf = (id) => parseInt(createHash('sha256').update(`lab:${id}`).digest('hex').slice(0, 8), 16) % 5;
-async function warmSuite(cases, verbose) {
+export const foldOf = (id) => parseInt(createHash('sha256').update(`lab:${id}`).digest('hex').slice(0, 8), 16) % 5;
+// `keep` picks which of the scored cases count (the search scores halves); all of them teach.
+export async function warmSuite(cases, verbose, keep = () => true) {
   const t = tally();
   for (let f = 0; f < 5; f++) {
     const teach = cases.filter((c) => foldOf(c.id) !== f && c.expected.accept.length);
@@ -73,12 +74,12 @@ async function warmSuite(cases, verbose) {
       return { ...sharedProduct(c.evidence, 'page'), host: new URL(c.evidence.url).hostname, collectionId, kind: a.kind || 'link' };
     }).filter((s) => s.collectionId || s.kind !== 'link');
     const prefs = learnFromSaves(saves, emptyPrefs());
-    for (const c of cases.filter((x) => foldOf(x.id) === f)) await runCase({ ...c, library: { ...c.library, prefs } }, t, verbose);
+    for (const c of cases.filter((x) => foldOf(x.id) === f && keep(x))) await runCase({ ...c, library: { ...c.library, prefs } }, t, verbose);
   }
   return t;
 }
 
-async function realSuite(data, since) {
+export async function realSuite(data, since) {
   const t0 = performance.now();
   const s = await scorecard(data, { since });
   const ms = (performance.now() - t0) / Math.max(1, s.placed.saves);
