@@ -160,6 +160,7 @@ const FIELD_WEIGHTS = {
   emoji: 1.2,
   gloss: 1.2,
   tagwords: 1.2,
+  mentions: 1.5, // LAB.creatorMentions: accounts the caption credits, as you've filed their posts
 };
 // Saves that skip any preview (toolbar icon, on-page buttons, right-click) only
 // file an item straight into a collection at or above this confidence.
@@ -702,6 +703,7 @@ function baseFields(product) {
     fields.gloss = glossWords(toks, { laughter: LAB.gloss !== 'nolaugh' }).join(' , ');
   }
   if (LAB.hashsplit) fields.tagwords = hashtagWords(p).join(' , ');
+  if (LAB.creatorMentions) fields.mentions = mentionTerms(p).join(' ');
   return fields;
 }
 
@@ -710,6 +712,49 @@ function baseFields(product) {
 export function creatorTerm(product) {
   const who = String(product?.instagram?.creator || '').trim().replace(/^@+/, '').toLowerCase();
   return /^[\p{L}\p{N}._-]{2,60}$/u.test(who) ? `@${who}` : '';
+}
+
+// LAB.creatorMentions: the accounts a caption names ("🎥 @thatchef", "with @studio.k"), as "@handle" terms,
+// less the post's own account. Instagram's collaborators (instagram.coauthors, when a reader keeps them)
+// come first.
+const MENTION_RE = /(?:^|[^\p{L}\p{N}_.@])@([\p{L}\p{N}._]{2,30})/gu;
+export function mentionTerms(product) {
+  const ig = product?.instagram || {};
+  const own = creatorTerm(product);
+  const names = [...(Array.isArray(ig.coauthors) ? ig.coauthors : []), ...[...String(ig.caption || '').slice(0, 2000).matchAll(MENTION_RE)].map((m) => m[1])];
+  const out = [];
+  for (const n of names) {
+    const t = creatorTerm({ instagram: { creator: String(n).replace(/\.+$/, '') } });
+    if (t && t !== own && !out.includes(t)) out.push(t);
+    if (out.length >= (LAB.mentionMax || 3)) break;
+  }
+  return out;
+}
+
+// LAB.creatorCalib: what an account says about a collection. An account always filed in one place says it
+// as surely as your own keyword, once you've filed a couple of its posts; one filed in many places says
+// close to nothing. Grows with how much you've filed there (half of its full pull after one move or two
+// kept saves) and falls with the square of the share that collection holds; under a share of
+// LAB.creatorMinShare (default 0.5) it says nothing.
+function accountWeight(entry, collectionId) {
+  const w = entry && entry[collectionId];
+  if (!(w > 0)) return 0;
+  const total = Object.values(entry).reduce((sum, v) => sum + (v > 0 ? v : 0), 0);
+  const share = w / total;
+  if (share < (LAB.creatorMinShare ?? 0.5)) return 0;
+  return (LAB.creatorCap ?? maxLearned()) * share * share * (1 - 0.5 ** (w / (LAB.creatorHalf ?? lesson().light)));
+}
+// LAB: whether an account is loyal to a collection: at least `min` lessons there and `share` of them.
+function loyalTo(entry, collectionId, min, share) {
+  const w = entry && collectionId ? entry[collectionId] : 0;
+  if (!(w > 0)) return false;
+  const total = Object.values(entry).reduce((sum, v) => sum + (v > 0 ? v : 0), 0);
+  return w >= min && w / total >= share;
+}
+// LAB: the collection an account is loyal to, or null.
+function loyalCollection(entry, min, share) {
+  if (!entry) return null;
+  return Object.keys(entry).find((id) => loyalTo(entry, id, min, share)) || null;
 }
 
 // Everyday words and social-post boilerplate. They turn up in posts of every kind, so learning them
@@ -813,7 +858,9 @@ export function salientTerms(product, max = LAB.titleTerms ?? 12) {
   body.push(...pool.slice(0, capTerms));
   const extra = [];
   if (LAB.emoji === 'field') for (const w of emojiWords(`${title} ${product?.instagram?.caption || ''}`, { laugh: !!LAB.laugh }).map(stem)) if (!seen.has(w) && !body.includes(w)) extra.push(w);
-  const out = [...terms.slice(0, max), ...[...new Set(tags)].slice(0, LAB.hashtagLearn ? 14 : (LAB.tagTerms ?? 8)), ...body, ...extra.slice(0, 3), ...(who ? [who] : [])];
+  // LAB.creatorMentionsLearn: the accounts it credits are learned as accounts too.
+  const credited = LAB.creatorMentionsLearn ? mentionTerms(product) : [];
+  const out = [...terms.slice(0, max), ...[...new Set(tags)].slice(0, LAB.hashtagLearn ? 14 : (LAB.tagTerms ?? 8)), ...body, ...extra.slice(0, 3), ...(who ? [who] : []), ...credited];
   return LAB.hashtagLearn ? [...new Set(out)] : out;
 }
 
@@ -908,7 +955,7 @@ function scanOf(fields, prefs) {
     if (!text) continue;
     if (field === 'retailer') continue; // handled by retailer preferences
     const f = { field, text, stems: null, grams: null };
-    if (field !== 'creator') {
+    if (field !== 'creator' && field !== 'mentions') {
       if (NAME_FIELDS.has(field) || (LAB.hashtagNames && field === 'hashtags')) f.stems = new Set(tokenize(text).map(stem));
       if (hasLearned) {
         const stems = tokenize(text).map(stem);
@@ -928,8 +975,9 @@ function collectMatches(candidate, candidateIndex, scan, recent = new Map()) {
   const { learned, social, reach } = scan;
   // What a learned word is worth here: its weight, more while your latest move of a save with that word
   // is fresh and came here, less while it's fresh and was moved out of here (recentLessons).
-  const learnedHere = (g) => {
-    const w = LAB.nb ? nbWeight(learned, learned[g], candidate.id) : learnedWeight(learned[g], candidate.id, scan.totals, scan.mass);
+  // weigh (lab: creatorCalib): another way to weigh it (accountWeight, for accounts).
+  const learnedHere = (g, weigh = null) => {
+    const w = weigh ? weigh(learned[g], candidate.id) : LAB.nb ? nbWeight(learned, learned[g], candidate.id) : learnedWeight(learned[g], candidate.id, scan.totals, scan.mass);
     const last = recent.get(g);
     if (!last || !(w > 0)) return w;
     if (last.to === candidate.id) return w + (LAB.recentWeight ?? RECENT_WEIGHT) * last.fresh;
@@ -952,8 +1000,16 @@ function collectMatches(candidate, candidateIndex, scan, recent = new Map()) {
   for (const { field, text, stems, grams } of scan.fields) {
     if (field === 'creator') {
       // Posts from an account you've filed before: the account is the word.
-      const w = candidate.id ? learnedHere(text) : 0;
+      const w = candidate.id ? learnedHere(text, LAB.creatorCalib ? accountWeight : null) : 0;
       if (w > 0) add(field, text, text, w, 'learned');
+      continue;
+    }
+    if (field === 'mentions') {
+      // LAB.creatorMentions: accounts the caption credits ("🎥 @thatchef"), as you've filed their posts.
+      for (const who of text.split(' ')) {
+        const w = candidate.id ? learnedHere(who, LAB.creatorCalib ? accountWeight : null) : 0;
+        if (w > 0) add(field, who, who, w, 'learned');
+      }
       continue;
     }
     for (const kw of candidate.strong) {
@@ -1381,6 +1437,9 @@ export function classify(product, context = {}) {
   scan.social = !!(product?.instagram || isSocialHost(product?.host || ''));
   scan.reach = LAB.fuzzy || LAB.bridge || LAB.kindBridge || LAB.groups ? reachOf(prefs, product) : null;
   const social = scan.social;
+  // The handle's own words ("Reel by @kavo.lune" puts "kavo" and "lune" in the title), and words that say
+  // nothing about a post ("reel", "post").
+  const creatorWords = !LAB.creatorEmpty ? new Set() : new Set(['reel', 'post', 'instagram', ...tokenize(fields.creator.slice(1)).map(stem), ...tokenize(fields.mentions || '').map(stem)]);
   candidates.forEach((cand, i) => {
     for (const m of collectMatches(cand, i, scan, recent)) all.push(m);
   });
@@ -1412,7 +1471,7 @@ export function classify(product, context = {}) {
     const key = `${m.candidateIndex}|${m.field}|${m.keyword}`;
     if (seen.has(key)) return;
     seen.add(key);
-    const fw = m.field === 'hashtags' ? (LAB.hashtagWeight ?? FW.hashtags ?? 1.2) : FW[m.field] || 1;
+    const fw = (m.field === 'mentions' && LAB.mentionWeight) || (m.field === 'hashtags' ? (LAB.hashtagWeight ?? FW.hashtags ?? 1.2) : FW[m.field] || 1);
     // LAB.nbFull: learned words are scored together below (nbPosterior), not one by one.
     if (m.kind === 'learned') learnedHit[m.candidateIndex] = true;
     if (!(LAB.nbFull && m.kind === 'learned')) scores[m.candidateIndex] += fw * m.weight;
@@ -1544,16 +1603,23 @@ export function classify(product, context = {}) {
     const words = new Set(mine.filter(single).map((m) => m.keyword));
     const leading = mine.some((m) => single(m) && (m.field === 'title' || m.field === 'creator' || (LAB.hashtagLeading && m.field === 'hashtags') || (m.kind !== 'learned' && m.kind !== 'group')));
     const who = (prefs.learnedKeywords || {})[fields.creator];
-    const account = !!who && top.cand.id && who[top.cand.id] >= 2 * lesson().light && (labLearning()
+    let account = !!who && top.cand.id && who[top.cand.id] >= 2 * lesson().light && (labLearning()
       // Lab: with counts stored past the cap, "at least three quarters of it here" is the share itself
       // (the same test as below while a weight is at most the cap).
       ? who[top.cand.id] / positiveTotal(who) >= 0.75
       : learnedWeight(who, top.cand.id) >= 0.75 * who[top.cand.id]);
-    const named = account || mine.some((m) => m.kind === 'strong' || m.kind === 'name' || m.field === 'instagramCollection');
+    // LAB.creatorLoyalMin / creatorLoyalShare: when an account counts as filed in one place.
+    if (LAB.creatorLoyalMin !== undefined || LAB.creatorLoyalShare !== undefined) account = loyalTo(who, top.cand.id, LAB.creatorLoyalMin ?? 2 * lesson().light, LAB.creatorLoyalShare ?? 0.75);
+    // LAB.creatorEmpty: a post with nothing to read but its account (an emoji caption, "Reel by @x").
+    const bare = LAB.creatorEmpty && !!who && ![...own].some((t) => t !== fields.creator && !t.includes(' ') && learnable(t) && !creatorWords.has(t));
+    if (bare && loyalTo(who, top.cand.id, LAB.creatorEmptyMin ?? 0.5, LAB.creatorLoyalShare ?? 0.75)) account = true;
+    // LAB.mentionNamed: an account the caption credits, filed in one place, names it as its own account would.
+    const credited = LAB.mentionNamed && (fields.mentions || '').split(' ').some((m) => m && loyalTo((prefs.learnedKeywords || {})[m], top.cand.id, LAB.creatorLoyalMin ?? 2 * lesson().light, LAB.creatorLoyalShare ?? 0.75));
+    const named = account || credited || mine.some((m) => m.kind === 'strong' || m.kind === 'name' || m.field === 'instagramCollection');
     if (feat) Object.assign(feat, { words: words.size, leading, account, named });
     if (!named && (words.size < 2 || !leading)) { confidence = Math.min(confidence, threshold - 0.05); if (feat) feat.socialCap = true; }
     // An account you always file in one place is as good as your own keyword, when nothing else argues.
-    else if (account && confidence >= threshold) { if (feat) feat.accountBoost = confidence < AUTO_FILE_CONFIDENCE; confidence = Math.max(confidence, AUTO_FILE_CONFIDENCE); }
+    else if ((account || credited) && (confidence >= threshold || LAB.creatorFloor || bare)) { if (feat) feat.accountBoost = confidence < AUTO_FILE_CONFIDENCE; confidence = Math.max(confidence, AUTO_FILE_CONFIDENCE); }
   }
   if (feat) {
     const ix = (r) => candidates.indexOf(r.cand);
@@ -1591,6 +1657,26 @@ export function classify(product, context = {}) {
     const p = nbOf(top);
     if (LAB.nbVeto && p < LAB.nbVeto) confidence = Math.min(confidence, threshold - 0.05);
     else if (LAB.nbBoost && p >= LAB.nbBoost && confidence >= threshold) confidence = Math.max(confidence, AUTO_FILE_CONFIDENCE);
+  }
+  // LAB.creatorDisagree: the words say one place, but the account is one you always file somewhere else.
+  // Not sure, then: it waits in Review with the account's collection as the first tile.
+  let accountPick = null;
+  if (LAB.creatorDisagree && fields.creator && (product?.instagram || isSocialHost(product?.host || '')) && top.userScore === 0) {
+    const home = loyalCollection((prefs.learnedKeywords || {})[fields.creator], LAB.creatorDisagreeMin ?? 2 * lesson().light, LAB.creatorDisagreeShare ?? 0.9);
+    // 'weak': only when the words for the winner are all things you taught it (no built-in word, topic or
+    // collection name), the filler that turns up in any caption.
+    const learnedOnly = () => all.every((m) => candidates[m.candidateIndex] !== top.cand || m.kind === 'learned');
+    const cand = home && home !== top.cand.id && (LAB.creatorDisagree !== 'weak' || learnedOnly()) ? candidates.find((c) => c.id === home) : null;
+    if (cand) {
+      confidence = Math.min(confidence, threshold - 0.05);
+      const i = candidates.indexOf(cand);
+      accountPick = { collectionId: cand.id, collectionName: cand.name, taxonomyKey: cand.taxonomyKey, score: Math.round(scores[i] * 10) / 10, isNew: false };
+    }
+  }
+  if (accountPick) {
+    const rest = alternatives.filter((a) => a.collectionId !== accountPick.collectionId);
+    alternatives.length = 0;
+    alternatives.push(accountPick, ...rest.slice(0, 3));
   }
   const reason = describeWhy(top.why);
   if (confidence < threshold && LAB.nbRank === 'tiles' && nbPost) {

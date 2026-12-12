@@ -224,3 +224,28 @@ Object.assign(VARIANTS, {
   'learning-max4000': { learnMaxTerms: 4000 },
   'learning-max2500': { learnMaxTerms: 2500 },
 });
+
+// creator-*: who posted it. creatorCalib weighs an account by how much of it you filed in one place
+// (accountWeight); creatorLoyalMin/Share say when an account counts as filed in one place; creatorFloor
+// files on such an account even when the caption's words are weak; creatorEmpty does that for a post with
+// nothing but its account to read; creatorDisagree sends a post to Review, its account's collection first,
+// when the words say elsewhere; creatorMentions reads accounts the caption credits (mentionNamed lets a
+// loyal one name the collection; creatorMentionsLearn learns them from your saves too).
+// Synthetic stress library for these: tools/qa/creator-stress.mjs.
+const creatorCalibSw = { creatorCalib: true };
+const creatorLoyalSw = { creatorLoyalMin: 1, creatorLoyalShare: 0.8 };
+Object.assign(VARIANTS, {
+  'creator-calib': { ...creatorCalibSw },
+  'creator-loyal': { ...creatorLoyalSw },
+  'creator-floor': { ...creatorLoyalSw, creatorFloor: true },
+  'creator-empty': { creatorEmpty: true },
+  'creator-disagree': { creatorDisagree: true },
+  'creator-disagree-weak': { creatorDisagree: 'weak' },
+  'creator-mentions': { creatorMentions: true },
+  'creator-mentions-named': { creatorMentions: true, mentionNamed: true },
+  'creator-mentions-learn': { creatorMentions: true, mentionNamed: true, creatorMentionsLearn: true },
+  'creator-calib-floor': { ...creatorCalibSw, ...creatorLoyalSw, creatorFloor: true, creatorEmpty: true },
+  'creator-all': { ...creatorCalibSw, ...creatorLoyalSw, creatorFloor: true, creatorEmpty: true, creatorDisagree: true, creatorMentions: true, mentionNamed: true },
+  'creator-strong': { ...creatorCalibSw, ...creatorLoyalSw, creatorFloor: true, creatorEmpty: true, creatorMentions: true, mentionNamed: true, creatorMentionsLearn: true },
+  'creator-best': { ...creatorCalibSw, ...creatorLoyalSw, creatorFloor: true, creatorEmpty: true, creatorDisagree: 'weak', creatorMentions: true, mentionNamed: true, creatorMentionsLearn: true },
+});
