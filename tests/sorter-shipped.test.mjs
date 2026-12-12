@@ -1,4 +1,4 @@
-// The switches the app ships (categorizer.js SHIPPED) are the lab's r2-nb-soft, and the lab's `base` ({})
+// The switches the app ships (categorizer.js SHIPPED) are the lab's r2-nb-soft without its stemmer, and the lab's `base` ({})
 // is still the engine from before they shipped, so before/after comparisons stay honest.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,16 +12,20 @@ const fresh = sorterAnswers(cat);
 // The same answers from categorizer.js at 34d01f8 (LAB empty, before SHIPPED), by tests/helpers/sorter-answers.mjs.
 const BEFORE_SHIPPED = 'd847d643d0bc59ad';
 
-test('SHIPPED is the r2-nb-soft variant, switch for switch, and the lab names it `shipped`', () => {
-  assert.deepEqual(JSON.parse(JSON.stringify(cat.SHIPPED)), VARIANTS['r2-nb-soft']);
+const WINNER = (() => { const { stem, ...rest } = VARIANTS['r2-nb-soft']; return rest; })();
+
+test('SHIPPED is the r2-nb-soft variant without the stemmer, switch for switch, and the lab names it `shipped`', () => {
+  assert.equal(VARIANTS['r2-nb-soft'].stem, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(cat.SHIPPED)), WINNER);
+  assert.ok(!cat.SHIPPED.stem, 'no stemmer: learned words stay as written, nothing to rewrite');
   assert.equal(VARIANTS.shipped, cat.SHIPPED);
   assert.ok(Object.isFrozen(cat.SHIPPED) && Object.isFrozen(cat.SHIPPED.lesson));
-  assert.deepEqual(JSON.parse(JSON.stringify(cat.LAB)), VARIANTS['r2-nb-soft'], 'what the app starts with');
+  assert.deepEqual(JSON.parse(JSON.stringify(cat.LAB)), WINNER, 'what the app starts with');
 });
 
-test('the app engine answers exactly as the lab’s r2-nb-soft on the wide and challenge fixtures', () => {
+test('the app engine answers exactly as that variant on the wide and challenge fixtures', () => {
   try {
-    cat.setSorterLab(VARIANTS['r2-nb-soft']);
+    cat.setSorterLab(WINNER);
     const lab = sorterAnswers(cat);
     assert.equal(lab.length, fresh.length);
     const diff = lab.findIndex((a, i) => a !== fresh[i]);

@@ -124,14 +124,16 @@ function labTopicWordsFor(collection, collections) {
 }
 
 // The switches the app runs with: the lab's winner on the owner's own library (variant r2-nb-soft in
-// tools/qa/sorter-variants.mjs, plus three engine fixes that came with shipping it). On 283 recent saves
-// learned from 1,104 (Dec 12 re-check, `--variants base,shipped --suites real`): collections right
-// 41.7 -> 43.5%, wrong 17.6 -> 14.8%, the right collection in Review's first three tiles 45.5 -> 57.8%.
+// tools/qa/sorter-variants.mjs, without its light stemmer, plus three engine fixes that came with shipping
+// it). On 283 recent saves learned from 1,104 (Dec 12 re-check of these switches, then named
+// `shipped-nostem`): collections right 41.7 -> 42.6%, wrong 17.6 -> 15.7%, the right collection in Review's first
+// three tiles 45.5 -> 57.8% and in its first tile 31.8 -> 35.6%. The stemmer (variant `shipped-stem`)
+// filed about 1 point better but put the right collection first less often (28.9%), and would have
+// meant rewriting every library's learned words once, so it stays a lab idea.
 // Written out here because the app doesn't load tools/; tests/sorter-shipped.test.mjs checks it still
 // equals that variant.
 //   vocab-best: the built-in topic vocabulary's additions (topic-vocab.js)
-//   stem, hashsplit, gloss, foreign: words as a caption says them ("cooking" is "cook"; restemPrefs
-//     rewrites a library learned before)
+//   hashsplit, gloss, foreign: words as a caption says them
 //   hashtag*: hashtags as their own field, split into words and learned
 //   groups: small groups of related words under a collection's topic (clusters.js), at half a point
 //   tiles: Review's tiles filled from your last-used and most-used collections
@@ -140,7 +142,7 @@ function labTopicWordsFor(collection, collections) {
 const deepFreeze = (o) => { for (const v of Object.values(o)) if (v && typeof v === 'object') deepFreeze(v); return Object.freeze(o); };
 export const SHIPPED = deepFreeze({
   vocabAliases: true, vocabWords: true, vocabTrim: true, vocabTopics: ['Road trip'], vocabJoin: true, vocabTax: true, vocabSocial: true, vocabBorrow: true,
-  stem: true, hashsplit: true, gloss: true, foreign: true,
+  hashsplit: true, gloss: true, foreign: true,
   hashtagField: true, hashtagSegment: true, hashtagGeneric: true, hashtagUserDict: true, hashtagCaptionDict: true, hashtagLearn: true, hashtagWeight: 2,
   groups: true, groupWeight: 0.5,
   tiles: true, tileFill: 3, tilePrior: 'mix',
@@ -2413,17 +2415,16 @@ function teach(next, product, fromId, toId, options) {
 
 // Saves already sitting in collections, each a kept suggestion: how the sorter catches up on a
 // library filed before it learned this way. One copy for the lot, so a big library stays quick.
-// LAB.stem (shipped): a library learned with the plain stemmer, rewritten for the light one. Stored words are
+// LAB.stem (a lab idea, not shipped): a library learned with the plain stemmer, rewritten for the light one. Stored words are
 // already plural-stripped, and the light stemmer only strips -ing / -ed after that, so rewriting each word
 // of a stored term gives the term the new stemmer would have learned. Words that become one ("cooking" and
 // "cook") add up, capped like any learned weight. Run once (prefs.termStyle 2 marks it): the light stemmer
 // isn't meant to run twice on a word ("embedded" is learned as "embed", which would become "emb").
 //
-// termStyle 2 is written here and nowhere else (emptyPrefs has none), and everything that copies prefs
-// keeps it. Where it runs: whenever prefs are learned into (copyForLearning), and on every load and import
-// in storage.js (getPrefs, readAll, importJSON's mergePrefs), so a library is rewritten the first time
-// this build reads it and never again. Returns `prefs` itself when there is nothing to do (already
-// termStyle 2, or the lab running without the light stemmer).
+// Where it runs: whenever prefs are learned into (copyForLearning), so the lab can try the light stemmer on
+// a library learned without it. The app never turns LAB.stem on; shipping it would also mean rewriting each
+// stored library once on load and keeping the termStyle 2 mark through import, export and iCloud sync.
+// Returns `prefs` itself when there is nothing to do (already termStyle 2, or no light stemmer).
 export function restemPrefs(prefs) {
   if (!prefs || prefs.termStyle === 2 || !LAB.stem) return prefs;
   const re = (term) => (term.startsWith('@') ? term : term.split(' ').map(lightSuffix).join(' '));

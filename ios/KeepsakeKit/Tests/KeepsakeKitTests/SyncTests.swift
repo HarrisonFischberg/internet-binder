@@ -172,21 +172,6 @@ struct SyncTests {
         }
     }
 
-    @Test func theLearnedWordsSpellingMarkSurvivesAMergeWithAnOlderBuild() throws {
-        try phone.put("kv", ["key": "prefs", "value": ["learnedKeywords": ["cook": ["k": 2]], "retailerPrefs": [:], "corrections": [], "termStyle": 2]])
-        try syncAll(cloud, phone, mac)
-        // The phone (this build) learns "bake"; the Mac, on a build from before termStyle, writes its prefs
-        // without the mark and learns "baking" at the same time.
-        try phone.put("kv", ["key": "prefs", "value": ["learnedKeywords": ["cook": ["k": 2], "bake": ["k": 1]], "retailerPrefs": [:], "corrections": [], "termStyle": 2]])
-        try mac.put("kv", ["key": "prefs", "value": ["learnedKeywords": ["cook": ["k": 2], "baking": ["k": 1]], "retailerPrefs": [:], "corrections": []]])
-        try syncAll(cloud, phone, mac)
-        for d in [phone, mac] {
-            let value = try SyncJSON.object(try #require(try d.db.get("kv", "prefs")))["value"] as! [String: Any]
-            #expect((value["termStyle"] as? NSNumber)?.intValue == 2, "kept, so the words written the new way are never rewritten again")
-            #expect((value["learnedKeywords"] as! [String: [String: Double]]) == ["cook": ["k": 2], "bake": ["k": 1], "baking": ["k": 1]])
-        }
-    }
-
     @Test func theAIUndoLogStaysOnItsDevice() throws {
         try phone.put("kv", ["key": "aiLog:1", "value": ["id": "1"]])
         try syncAll(cloud, phone, mac)

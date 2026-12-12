@@ -832,62 +832,6 @@ test('an Instagram post keeps its location tag (bounded, a pin only with both re
   assert.equal(c.instagram.place, null);
 });
 
-// The sorter's light stemmer (categorizer.js SHIPPED.stem) writes learned words differently ("cooking" is
-// "cook"). A library learned before it is rewritten exactly once (restemPrefs, marked termStyle 2).
-const OLD_WORDS = { cooking: { k: 2 }, cook: { k: 1 }, 'cooking pasta': { k: 1 }, '@chef': { k: 3 } };
-const NEW_WORDS = { cook: { k: 3 }, 'cook pasta': { k: 1 }, '@chef': { k: 3 } };
-async function olderLibrary(prefs) {
-  const db = makeDb();
-  await db.put('kv', [{ key: 'prefs', value: { learnedKeywords: OLD_WORDS, learnedKinds: { baking: { recipe: 1 } }, retailerPrefs: {}, corrections: [{ at: '2026-11-01T00:00:00Z', to: 'k', terms: ['cooking', 'cooking pasta'] }], ...prefs } }]);
-  return fresh(undefined, db);
-}
-
-test('a library learned before the light stemmer is rewritten once, on its first start, and marked', async () => {
-  const { store, db } = await olderLibrary({});
-  const stored = (await db.get('kv', 'prefs')).value;
-  assert.equal(stored.termStyle, 2);
-  assert.deepEqual(stored.learnedKeywords, NEW_WORDS, '"cooking" and "cook" are one word now, their weights added');
-  assert.deepEqual(stored.learnedKinds, { bake: { recipe: 1 } });
-  assert.deepEqual(stored.corrections[0].terms, ['cook', 'cook pasta']);
-  // Never twice: a word already written the new way ("embed", from "embedded") would lose more letters.
-  await db.put('kv', [{ key: 'prefs', value: { ...stored, learnedKeywords: { ...stored.learnedKeywords, embed: { k: 1 } } } }]);
-  await createStore(memoryBackend(), db).init();
-  assert.deepEqual((await store.getPrefs()).learnedKeywords.embed, { k: 1 });
-  assert.equal((await store.getAll()).prefs.termStyle, 2);
-});
-
-test('prefs that arrive the old way later (a sync from a device not yet updated) are rewritten when next read', async () => {
-  const { store, db } = await fresh();
-  await db.put('kv', [{ key: 'prefs', value: { learnedKeywords: OLD_WORDS, retailerPrefs: {}, corrections: [] } }]);
-  assert.deepEqual((await store.getPrefs()).learnedKeywords, NEW_WORDS);
-  assert.equal((await db.get('kv', 'prefs')).value.termStyle, 2, 'and stored so');
-  // Learning on top of them, and a patch, keep the new spelling and the mark.
-  await db.put('kv', [{ key: 'prefs', value: { learnedKeywords: OLD_WORDS, retailerPrefs: {}, corrections: [] } }]);
-  await store.updatePrefs({ confidenceThreshold: 0.7 });
-  const after = (await db.get('kv', 'prefs')).value;
-  assert.deepEqual([after.learnedKeywords, after.termStyle, after.confidenceThreshold], [NEW_WORDS, 2, 0.7]);
-});
-
-test('a backup from an older build is restemmed as it is imported; one from this build is taken as it is', async () => {
-  const backup = (prefs) => ({ format: 'keepsake-export', schemaVersion: SCHEMA_VERSION, collections: {}, items: {}, prefs: { retailerPrefs: {}, corrections: [], ...prefs } });
-  const { store } = await fresh();
-  await store.updatePrefs({ learnedKeywords: { cook: { k: 1 }, embed: { k: 1 } } });
-  // Older build: its words are rewritten, then added to the ones here.
-  await store.importJSON(backup({ learnedKeywords: { cooking: { k: 2 }, 'cooking pasta': { k: 1 } } }));
-  let p = await store.getPrefs();
-  assert.deepEqual(p.learnedKeywords, { cook: { k: 3 }, embed: { k: 1 }, 'cook pasta': { k: 1 } });
-  assert.equal(p.termStyle, 2);
-  // This build (termStyle 2): nothing is rewritten, "embed" stays "embed".
-  await store.importJSON(backup({ learnedKeywords: { embed: { k: 1 } }, termStyle: 2 }));
-  p = await store.getPrefs();
-  assert.deepEqual(p.learnedKeywords.embed, { k: 2 });
-  assert.equal(validateExport(await store.exportJSON()).prefs.termStyle, 2, 'an export says how its words are written');
-  // Replacing the library with an older backup: its words are rewritten too.
-  await store.importJSON(backup({ learnedKeywords: { cooking: { k: 2 } } }), { mode: 'replace' });
-  p = await store.getPrefs();
-  assert.deepEqual([p.learnedKeywords, p.termStyle], [{ cook: { k: 2 } }, 2]);
-});
-
 for (const [kind, factory] of Object.entries(KINDS)) {
   describe(`storage on ${kind}`, () => {
     for (const [name, fn] of tests) {

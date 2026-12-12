@@ -330,7 +330,6 @@ function categorizationSection(ctx) {
     const learnedBox = el('div', { class: 'field' }, [
       el('label', { class: 'label' }, [`Learned from your corrections (${termCount} ${termCount === 1 ? 'term' : 'terms'}, ${moveCount} moves)`]),
       top.length ? el('div', { class: 'chips' }, top.map((x) => el('span', { class: 'chip', title: `weight ${x.weight}` }, [`${x.term} → ${x.collectionName}`]))) : el('p', { class: 'help' }, ['Nothing learned yet. Move an item between collections and Internet Binder will pick up the pattern.']),
-      top.length ? el('p', { class: 'help' }, ['Words are shown as Internet Binder keeps them: “cooking” and “cooked” are both “cook”, and a few are cut short (“dancing” is “danc”).']) : null,
       retailers.length ? el('p', { class: 'help' }, ['Retailer habits: ' + retailers.map((x) => `${x.host} → ${x.collectionName}`).join(' · ')]) : null,
       el('div', { class: 'actions-row' }, [el('button', { type: 'button', class: 'btn btn-sm', disabled: !termCount && !retailers.length, onClick: async () => {
         // Undo instead of "Are you sure?": the toast puts back what was learned (as iOS does).
