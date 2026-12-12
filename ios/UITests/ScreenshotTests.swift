@@ -207,9 +207,14 @@ final class ScreenshotTests: XCTestCase {
             safari.launch()
             safari.open(URL(string: "https://example.com/?shot=\(UUID().uuidString.prefix(6))")!)
             sleep(4)
-            safari.buttons["MoreMenuButton"].tap()   // Safari's Page Menu holds Share
+            let menu = safari.buttons["MoreMenuButton"]
             let shareItem = safari.descendants(matching: .any).matching(NSPredicate(format: "label == 'Share'")).firstMatch
-            XCTAssertTrue(shareItem.waitForExistence(timeout: 5))
+            // Safari can dismiss its menu when the new page finishes loading.
+            for _ in 0..<2 {
+                if menu.waitForExistence(timeout: 5), menu.isHittable { menu.tap() }
+                if shareItem.waitForExistence(timeout: 5) { break }
+            }
+            guard shareItem.exists else { XCTFail("Safari did not show Share"); return }
             shareItem.tap()
             sleep(2)
             let keepsake = safari.descendants(matching: .any).matching(NSPredicate(format: "label == 'Binder'")).firstMatch

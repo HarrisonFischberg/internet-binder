@@ -20,10 +20,20 @@ test('a link in Kitchen that is a recipe moves to Recipes with its ingredients a
   assert.equal(patch.collectionId, null);
   assert.equal(patch.previousCollections.at(-1), 'kitchen');
   assert.equal(patch.title, 'Sugar-free marshmallows');
-  assert.equal(patch.details.ingredients.length, 3);
-  assert.equal(patch.details.source, 'ai');
+  assert.deepEqual(patch.details.ingredients, ['60g powdered gelatin', '400g allulose', '2 tsp vanilla extract']);
+  assert.deepEqual(patch.details.steps, ['Add the gelatin to cold water, then whisk in the hot syrup']);
+  assert.equal(patch.details.source, 'caption', 'the inline list and directions were read locally');
   assert.equal(patch.details.drafted, undefined, 'all of it is in the caption');
   assert.deepEqual(changes.map((c) => c.field), ['kind', 'recipe details', 'title']);
+});
+
+test('a provider that structures prose still gets credit when the local parser has no list', () => {
+  const caption = 'Make marshmallows with 60g powdered gelatin and 400g allulose. Whisk in the hot syrup.';
+  const { patch } = planUnderstanding(post(caption), ai('recipe', {
+    ingredients: ['60g powdered gelatin', '400g allulose'], steps: ['Whisk in the hot syrup'],
+  }), caption.toLowerCase());
+  assert.equal(patch.details.source, 'ai');
+  assert.equal(patch.details.drafted, undefined);
 });
 
 test('a recipe that is only in the video: what the provider drafted is marked, even when it says it read it', () => {

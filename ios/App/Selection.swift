@@ -34,9 +34,9 @@ struct HeaderSelectButton: View {
             selecting.toggle()
             selected = []
         } label: {
-            Text(selecting ? "Done" : "Select").font(.subheadline.weight(.semibold))
+            Text(selecting ? "Done" : "Select").font(.subheadline.weight(.semibold)).fixedSize()
                 .foregroundStyle(selecting ? t.onPrimary : t.ink)
-                .padding(.horizontal, 16).frame(minHeight: 44)
+                .padding(.horizontal, 12).frame(minHeight: 44)
                 .contentShape(Capsule())
                 .ksGlass(Capsule(), tint: selecting ? t.primary : nil)
         }

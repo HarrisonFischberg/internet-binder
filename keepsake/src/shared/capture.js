@@ -5,7 +5,7 @@
 // through the enrich/fill hooks.
 
 import { classify, learnFromCorrection, learnedKindOf, isSocialHost, AUTO_FILE_CONFIDENCE } from './categorizer.js';
-import { parsePrice, sanitizeText, nowIso, prettyRetailer, hostnameOf } from './util.js';
+import { parsePrice, sanitizeText, sanitizeUrl, nowIso, prettyRetailer, hostnameOf } from './util.js';
 import { parsePostBundle } from '../instagram/post.js';
 import { isXPost, parseXPost, xPostRecord, xPostUrl } from './xPost.js';
 import { parseLink, mergeLinkRead } from './linkReader.js';
@@ -16,6 +16,29 @@ import { aiAvailable, usableKey } from '../ai/provider.js';
 
 // Lifestyle kinds whose details are filled in after the save (AI or Lookups, when turned on).
 export const FILLED_KINDS = ['place', 'media', 'book', 'recipe', 'workout'];
+const MUSIC_TYPE = /^music\.(song|album|playlist|musician)$/i;
+
+// Match only known music routes. No page read or catalog query is needed.
+function musicType(url) {
+  const spotify = String(url || '').match(/^https?:\/\/open\.spotify\.com\/(?:intl-[a-z-]+\/)?(track|album)\/[a-z0-9]{10,30}(?:[/?#]|$)/i);
+  if (spotify) return 'music.' + (spotify[1].toLowerCase() === 'track' ? 'song' : spotify[1].toLowerCase());
+  const apple = String(url || '').match(/^https?:\/\/music\.apple\.com\/(?:[a-z]{2}\/)?(album|song)\/(?:[^/?#]+\/)?\d+\/?(?:\?([^#]*))?(?:#.*)?$/i);
+  if (apple) return apple[1].toLowerCase() === 'song' || /(?:^|&)i=\d+(?:&|$)/.test(apple[2] || '') ? 'music.song' : 'music.album';
+  return '';
+}
+
+// Accept one complete offer, not a dollar amount in a review, comparison or list.
+// Save the source post and the linked listing separately. Never fetch the listing here.
+function captionOffer(product) {
+  if (!(product.isInstagram || product.isXPost) || product.instagram?.products?.length) return null;
+  const text = String(product.instagram?.caption || product.description || '').trim();
+  const m = text.match(/^(?:shop|buy|get)\s+(?:(?:this|these|the)\s+)?([\p{L}][\p{L} \d'-]{2,70}?)\s+for\s+([$£€]\s*\d{1,6}(?:\.\d{2})?)\s+(?:at|from|on)\s+(https?:\/\/[^\s]+)$/iu);
+  if (!m || /\b(?:or|and|off|discount|save|from|gift card|shipping|credit|subscription|month|year)\b/i.test(m[1])) return null;
+  const shopUrl = sanitizeUrl(m[3].replace(/[.,!…]+$/u, ''));
+  const price = parsePrice(m[2]);
+  if (!shopUrl || isSocialHost(hostnameOf(shopUrl)) || !price?.amount) return null;
+  return { shopUrl, shopTitle: m[1], ...price };
+}
 
 export function normalizeProduct(raw) {
   const p = { ...(raw || {}) };
@@ -23,9 +46,15 @@ export function normalizeProduct(raw) {
   // so the save knows what the post says even when the page's title is just "Instagram".
   if (p.isInstagram && p.igBundle && !p.instagram) {
     const post = parsePostBundle(p.igBundle, p.canonicalUrl || p.url);
-    if (post.caption || post.creator || post.location) {
-      p.instagram = { caption: post.caption, creator: post.creator, location: post.location || p.igLocation?.name || '', hashtags: post.hashtags, postedAt: post.postedAt, links: post.links, products: post.products };
-      if (post.caption && (!p.description || p.description.length < post.caption.length)) p.description = post.caption;
+    if (post.ok || post.location) {
+      p.instagram = { caption: post.caption, creator: post.creator, location: post.location || p.igLocation?.name || '', hashtags: post.hashtags, postedAt: post.postedAt, links: post.links, products: post.products,
+        place: post.place, originalImage: post.image, linkInBio: post.linkInBio, postType: post.type };
+      if (!p.image && post.image) p.image = post.image;
+      if (!p.hashtags?.length && post.hashtags.length) p.hashtags = post.hashtags;
+      // One explicit tag can name an otherwise unnamed share. Never pick a winner
+      // from a carousel, turn the whole post into a listing or replace its URL.
+      if (post.products.length === 1 && !post.caption && (!p.title || genericTitle(p.title) || p.title === p.url)) p.title = post.products[0].name;
+      if (post.caption && (!p.description || p.description.length < post.caption.length || p.description === p.igBundle.meta?.['og:description'])) p.description = post.caption;
       if (post.location && !p.igLocation?.name) p.igLocation = { name: post.location };
     }
   }
@@ -64,6 +93,13 @@ export function normalizeProduct(raw) {
     else { p.title = 'Picture'; delete p.description; }
   }
   delete p.ocr;
+  // Keep the published media type available to the normal collection scorer.
+  // A streaming service can also carry podcasts, so its name alone is insufficient.
+  if (!p.media?.ogType || p.media.ogType === 'music') {
+    const type = musicType(p.canonicalUrl || p.url);
+    if (type) p.media = { ...p.media, ogType: type };
+  }
+  if (!p.schemaCategory && MUSIC_TYPE.test(p.media?.ogType)) p.schemaCategory = p.media.ogType.replace('.', ' ');
   if (p.price === null || p.price === undefined || p.price === '' || Number.isNaN(Number(p.price))) {
     const parsed = parsePrice(p.priceText || p.price, p.currency);
     if (parsed) {
@@ -85,6 +121,10 @@ export function normalizeProduct(raw) {
 export function topicsFor(kind, product, details) {
   if (!['video', 'article', 'link'].includes(kind)) return {};
   const topics = guessTopics({ title: product.title, channel: details.channel || details.siteName || product.siteName || '', description: product.description, hashtags: product.hashtags });
+  if (MUSIC_TYPE.test(product.media?.ogType) && !topics.includes('Music')) {
+    topics.unshift('Music');
+    topics.splice(3);
+  }
   return topics.length ? { topics, topicsBy: 'guess' } : {};
 }
 
@@ -138,7 +178,7 @@ export function placeOf(product) {
   const fromHome = placeFromHome(product.home);
   if (fromHome) return fromHome;
   // A post or page that names the place in its caption or location tag.
-  const { details, title } = detailsForKind('place', { title: product.title, description: product.description, url: product.url, instagram: { caption: product.description, location: product.igLocation?.name || '' } });
+  const { details, title } = detailsForKind('place', { title: product.title, description: product.description, url: product.url, instagram: { caption: product.instagram?.caption || product.description, location: product.igLocation?.name || product.instagram?.location || '', place: product.instagram?.place } });
   return title ? { ...details, name: title } : details;
 }
 
@@ -166,6 +206,7 @@ export function kindOfCapture(product) {
   if (product.isInstagram || product.isXPost || product.isPost || product.isScreenshot) {
     const found = recipeOrWorkout(product.description, workoutOf(product));
     if (found) return found.kind;
+    if (captionOffer(product)) return 'product';
     const about = `${product.title || ''}\n${product.description || ''}`;
     // A location tag is where it was posted from; on a post about AI or code it says nothing about a place.
     if (product.igLocation?.name && !offTopicForPlace(about)) return 'place';
@@ -203,6 +244,7 @@ export function kindOfCapture(product) {
   if (!fromTypes && (videoPlatform(product.url) || /^video\./.test(og))) return 'video';
   if (!fromTypes && og === 'article') return 'article';
   if (fromTypes === 'product' || product.price !== null || product.priceText) return 'product';
+  if (MUSIC_TYPE.test(og)) return 'link';
   // A post on X, Reddit, Pinterest, Threads… with no price and no product data is a post, not a product.
   if (isSocialHost(host)) return 'link';
   return product.sparse ? 'link' : 'product';
@@ -237,6 +279,19 @@ export function captureFacts(product) {
   }
   // A video's site by its own name ("YouTube", not "Youtube" from the address).
   if (kind === 'video' && details.platform) product.retailer = details.platform;
+  if (kind === 'product') {
+    const offer = captionOffer(product);
+    if (offer) {
+      if (!product.title || genericTitle(product.title) || product.title === product.description || product.title === product.description?.split(offer.shopUrl)[0].trim()) {
+        product.title = offer.shopTitle.replace(/^./, (c) => c.toUpperCase());
+      }
+      if (product.price == null) {
+        product.price = offer.amount;
+        product.currency = offer.currency;
+      }
+      Object.assign(details, { shopUrl: offer.shopUrl, shopTitle: offer.shopTitle, source: 'page' });
+    }
+  }
   if (kind !== 'product') {
     // A price on a recipe or article page is an ad or a cookbook, not this save's price.
     product.price = null;
@@ -318,7 +373,11 @@ export async function saveCapture(store, rawProduct, { collectionId = null, forc
   // saying why, rather than a guess from an address. (QA: 0 of 214 link-only shares can be filed right.)
   if (product.isInstagram && kind === 'link' && !product.description && !product.instagram?.caption && !given) {
     if (!product.title) product.title = /\/reels?\//.test(product.url || '') ? 'Instagram reel' : 'Instagram post';
-    if (classification.isInbox) classification = { ...classification, reason: 'Only the link came through (Instagram showed a sign-in page), so there was nothing to sort by' };
+    if (classification.isInbox && !product.instagram?.products?.length) {
+      const reason = product.igRead === 'off' ? 'Reading Instagram posts is off in Settings, so only the link was saved'
+        : 'Only the link came through. Instagram did not share a caption to sort by.';
+      classification = { ...classification, reason };
+    }
   }
   if (product.isXPost && kind === 'link' && !product.description && !product.instagram?.caption && !given) {
     if (!product.title || product.title === product.url) product.title = 'Post on X';
