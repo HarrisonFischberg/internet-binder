@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { verifiedEvidence, planFiling, fileSave, autoFiles } from '../keepsake/src/shared/filing.js';
-import { tidySave } from '../keepsake/src/shared/fill.js';
+import { tidySave, readImported } from '../keepsake/src/shared/fill.js';
 import { createStore, memoryBackend, memoryRecordBackend, DEFAULT_SETTINGS } from '../keepsake/src/shared/storage.js';
 import { setLocalModel } from '../keepsake/src/ai/provider.js';
 
@@ -152,5 +152,21 @@ test('a new save: the AI files it only with AI files new saves on', async () => 
   assert.equal(on.filingAsked, 1);
   assert.equal(on.saved.collectionId, on.ai.id);
   assert.equal(autoFiles({ ai: { autoFile: true } }), true);
+  // Run AI on imported saves is a run you start: it files with the switch off, as it always has.
+  const store = createStore(memoryBackend(), memoryRecordBackend());
+  await store.init();
+  for (const c of await store.getCollections()) await store.deleteCollection(c.id);
+  const ai = await store.createCollection({ name: 'AI' });
+  const aiId = ai?.collection?.id || ai?.id || ai;
+  const item = await store.addItem({ type: 'instagram', kind: 'link', title: 'Claude Code prompts for AI agents', url: 'https://www.instagram.com/p/dev3/', instagram: { caption: 'Claude Code prompts for AI agents' }, collectionId: null, needsReview: true, needsAi: true });
+  setLocalModel({ ready: () => true, respond: async ({ userText }) => {
+    if (!String(userText).includes('Collections: ')) return JSON.stringify({ kind: 'link', confidence: 0.9, title: 'Claude Code prompts for AI agents', details: {}, drafted: [] });
+    return JSON.stringify({ type: 'link', topic: 'x', collection: 'c1', evidence: ['Claude Code prompts'], needsReview: false });
+  } });
+  try {
+    await store.updateSettings({ ai: { on: true, provider: 'apple' } });
+    await readImported(store, item.id, { deviceOnly: true });
+    assert.equal((await store.getItem(item.id)).collectionId, aiId);
+  } finally { setLocalModel(null); }
   assert.equal(autoFiles({ ai: {} }), false);
 });

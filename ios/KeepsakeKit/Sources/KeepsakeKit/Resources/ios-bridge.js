@@ -445,8 +445,8 @@
       return changed;
     },
     // Apple Intelligence reads every save it hasn't yet, a few at a time (each app open and finished save),
-    // newest first, imports included: what it is, its details, a tidier title and a collection (Fix with
-    // AI, on the device only). Each save is tried once; what it can't work out stays as it is, for Fix with
+    // newest first, imports included: what it is, its details, a tidier title, and a collection only with
+    // AI files new saves on (Fix with AI, on the device only). Each save is tried once; what it can't work out stays as it is, for Fix with
     // AI with your key. Nothing leaves the device.
     async readOnDevice() {
       if (!K.provider.localModelReady() || resting()) return 0;

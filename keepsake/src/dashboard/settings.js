@@ -717,7 +717,7 @@ export function renderAI(ctx, view) {
         }
         const confirmed = await UI.confirmDialog({
           title: 'Turn on Optional AI?',
-          message: `After each save, once it’s stored on this device, Internet Binder will send the item’s title, price, description, retailer and your collection names to ${cfg.baseUrl}. The AI then tidies the title and may move the save to a better collection, unless you already changed them; every change can be undone. “Fix with AI” and “Find products” also become available; they only send anything when you start them.`,
+          message: `After each save, once it’s stored on this device, Internet Binder will send the item’s title, price, description, retailer and your collection names to ${cfg.baseUrl}. The AI then tidies the title, unless you already changed it; the sorter on this device still picks the collection, and the AI moves a save only with “AI files new saves” on or when you run Check with AI. Every change can be undone. “Fix with AI” and “Find products” also become available; they only send anything when you start them.`,
           confirmLabel: 'Turn on',
         });
         if (!confirmed) return false;

@@ -154,7 +154,8 @@ export async function tidySave(store, id, deps = {}) {
   // A post or link (not something to buy): which of your collections it's about, with the words of the save
   // that show it, checked before it moves (filing.js). Products keep the shopper's tidy below.
   // With AI files new saves off (the default), the sorter's pick stands: nothing here moves the save.
-  const files = autoFiles(settings);
+  // deps.file: a run you started (Run AI on imported saves) files as it always has.
+  const files = deps.file === true || autoFiles(settings);
   if (kindOf(read) !== 'product') {
     if (!files) {
       await store.updateItem(id, { captureState: 'complete', captureError: '' }, { by: 'machine' });
@@ -208,7 +209,8 @@ export async function tidySave(store, id, deps = {}) {
 
 // Run AI on imported saves, for one save a bulk import flagged (needsAi): your provider reads it
 // (understand.js), then a Lifestyle save gets its fill-in (Lookups) and anything else the AI tidy a new
-// save gets (tidySave: title and collection). The provider's errors are thrown, so the caller can slow
+// save gets (tidySave: title and collection; you started this run, so it files whatever AI files new saves
+// says). The provider's errors are thrown, so the caller can slow
 // down and try again (src/shared/aiQueue.js); the save stays flagged until it has been read.
 export async function readImported(store, id, deps = {}) {
   const item = await store.getItem(id);
@@ -225,7 +227,7 @@ export async function readImported(store, id, deps = {}) {
   } else if (!hasOwnView(kindOf(current))) {
     // The shopping tidy: already read above, so this is the one request that files it.
     await store.updateItem(id, { captureState: 'pending' }, { by: 'machine' });
-    await tidySave(store, id, deps).catch(() => {});
+    await tidySave(store, id, { ...deps, file: true }).catch(() => {});
   }
   const after = await store.getItem(id);
   return { kind: kindOf(after || current), changed: !!after && JSON.stringify([after.title, after.kind, after.collectionId, after.details]) !== before };
