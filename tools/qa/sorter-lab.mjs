@@ -16,7 +16,8 @@
 //
 // Columns: right = placed where it belongs (Review counts as right only where a case accepts it);
 // wrong = filed somewhere it doesn't belong; review = left in Review; first / top3 = of the saves left in
-// Review that have a right collection, how often the first tile, or one of the three, is it;
+// Review that have a right collection, how often the first tile, or one of the three, is it (real also
+// gives them as the iPhone Share sheet draws its tiles, with your last-used and most-used collections);
 // ms = time per save.
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -85,6 +86,7 @@ async function realSuite(data, since) {
   return {
     n: s.placed.saves, right: s.placed.right * s.placed.saves, wrong: s.placed.wrong * s.placed.saves, review: s.placed.review * s.placed.saves,
     waiting: s.picks.waiting, first: (s.picks.firstRight || 0) * s.picks.waiting, top3: (s.picks.inTopThree || 0) * s.picks.waiting, ms: ms * s.placed.saves,
+    phoneFirst: (s.picks.iphoneFirstRight || 0) * s.picks.waiting, phoneTop3: (s.picks.iphoneInTopThree || 0) * s.picks.waiting,
     collections: s.collections, checkedByYou: s.checkedByYou, since: s.since, learnedFrom: s.learnedFrom,
   };
 }
@@ -118,11 +120,11 @@ export function table(results) {
   for (const s of suites) {
     const first = Object.values(results).find((r) => r[s]);
     lines.push(`${s} (${first[s].n} saves${first[s].since ? `, from ${first[s].since}, learned from ${first[s].learnedFrom}` : ''})`);
-    lines.push(`  ${'variant'.padEnd(26)} right wrong review | waiting first  top3 |   ms${s === 'real' ? ' | coll right  wrong' : ''}`);
+    lines.push(`  ${'variant'.padEnd(26)} right wrong review | waiting first  top3 |   ms${s === 'real' ? ' | coll right  wrong | iPhone first top3' : ''}`);
     for (const [v, r] of Object.entries(results)) {
       const t = r[s];
       if (!t) continue;
-      const extra = s === 'real' ? ` |     ${p(t.collections.right * t.collections.saves, t.collections.saves)}  ${p(t.collections.wrong * t.collections.saves, t.collections.saves)}` : '';
+      const extra = s === 'real' ? ` |     ${p(t.collections.right * t.collections.saves, t.collections.saves)}  ${p(t.collections.wrong * t.collections.saves, t.collections.saves)} |       ${p(t.phoneFirst, t.waiting)} ${p(t.phoneTop3, t.waiting)}` : '';
       lines.push(`  ${v.padEnd(26)} ${p(t.right, t.n)} ${p(t.wrong, t.n)}  ${p(t.review, t.n)} | ${String(t.waiting).padStart(7)} ${p(t.first, t.waiting)} ${p(t.top3, t.waiting)} | ${(t.ms / Math.max(1, t.n)).toFixed(1).padStart(4)}${extra}`);
     }
   }

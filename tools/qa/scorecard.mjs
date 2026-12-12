@@ -25,7 +25,7 @@ import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { sharedProduct, libraryFor } from './lib/firstpass.mjs';
 import { saveCapture } from '../../keepsake/src/shared/capture.js';
-import { kindOf, hasOwnView } from '../../keepsake/src/shared/kinds.js';
+import { kindOf, hasOwnView, LIFESTYLE } from '../../keepsake/src/shared/kinds.js';
 import { learnFromSaves, emptyPrefs } from '../../keepsake/src/shared/categorizer.js';
 
 const isInstagram = (url) => /^https?:\/\/(www\.)?instagram\.com\//i.test(String(url || ''));
@@ -59,6 +59,24 @@ export function casesFrom(data) {
 // The day the newest fifth of the saves starts.
 export const defaultSince = (cases) => (cases.length ? cases[Math.floor(cases.length * 0.8)].at.slice(0, 10) : '');
 
+// The iPhone Share sheet's three tiles (ios/KeepsakeKit Library.swift `picks`, ported): the sorter's
+// ranking (its `alternatives`, ones that exist and that it found evidence for), with the collection you
+// used last as the third tile, then your recent ones and the places you file to most.
+export function iphonePicks(likely, destinations, counts, recent, limit = 3) {
+  const out = [];
+  const add = (id) => { if (destinations.includes(id) && !out.includes(id)) out.push(id); };
+  const ranked = likely.filter((id) => destinations.includes(id));
+  const lead = recent.length ? Math.max(1, limit - 1) : ranked.length;
+  ranked.slice(0, lead).forEach(add);
+  if (recent[0]) add(recent[0]);
+  ranked.slice(lead).forEach(add);
+  recent.slice(1).forEach(add);
+  const used = destinations.filter((d) => (counts[d] || 0) > 0).sort((a, b) => (counts[b] - counts[a]) || a.localeCompare(b));
+  for (const d of used) if (!out.includes(d)) out.push(d);
+  const o = out.slice(0, limit);
+  return o.length < 2 ? [] : o;
+}
+
 const tally = () => ({ saves: 0, right: 0, review: 0, wrong: 0 });
 const add = (t, landed) => { t.saves++; t[landed]++; };
 const rate = (n, d) => (d ? Math.round((n / d) * 1000) / 1000 : null);
@@ -77,7 +95,11 @@ export async function score(data, { since = '' } = {}) {
   const { store } = await libraryFor({ collections: library.collections, prefs });
 
   const all = tally(); const checked = tally(); const views = tally(); const filing = tally();
-  const picks = { waiting: 0, first: 0, top3: 0 };
+  const picks = { waiting: 0, first: 0, top3: 0, phoneFirst: 0, phoneTop3: 0 };
+  // Where each save sits, in time order, for the iPhone's counts and recent collections.
+  const placeOf = (c) => (c.want.collection ? idOf.get(c.want.collection) : `kind:${c.want.view}`);
+  const timeline = past.map((c) => ({ at: c.at, place: placeOf(c) }));
+  const destinations = [...library.collections.map((c) => c.id), ...LIFESTYLE().map((k) => `kind:${k.value}`)];
   const byPlace = new Map();
   for (const c of fresh) {
     const r = await saveCapture(store, sharedProduct(c.evidence, 'page'), { source: 'share-sheet', instant: true });
@@ -102,7 +124,19 @@ export async function score(data, { since = '' } = {}) {
       picks.waiting++;
       if (offered[0] === wantId) picks.first++;
       if (offered.slice(0, 3).includes(wantId)) picks.top3++;
+      const likely = (cl.alternatives || []).filter((a) => !a.isNew && !a.prior).map((a) => a.collectionId).filter(Boolean);
+      const counts = {};
+      for (const t of timeline) counts[t.place] = (counts[t.place] || 0) + 1;
+      const recent = [];
+      for (const t of [...timeline].sort((a, b) => b.at.localeCompare(a.at))) {
+        if (!t.place.startsWith('kind:') && !recent.includes(t.place)) recent.push(t.place);
+        if (recent.length >= 3) break;
+      }
+      const tiles = iphonePicks(likely, destinations, counts, recent);
+      if (tiles[0] === wantId) picks.phoneFirst++;
+      if (tiles.includes(wantId)) picks.phoneTop3++;
     }
+    timeline.push({ at: c.at, place: placeOf(c) });
     // What the person does next, and what the sorter learns from it.
     if (right) { if (wantId) await store.confirmFiling(item.id); continue; }
     if (c.want.view) await store.updateItem(item.id, { kind: c.want.view, collectionId: null, needsReview: false });
@@ -119,7 +153,7 @@ export async function score(data, { since = '' } = {}) {
     checkedByYou: rates(checked),
     lifestyleViews: rates(views),
     collections: rates(filing),
-    picks: { waiting: picks.waiting, firstRight: rate(picks.first, picks.waiting), inTopThree: rate(picks.top3, picks.waiting) },
+    picks: { waiting: picks.waiting, firstRight: rate(picks.first, picks.waiting), inTopThree: rate(picks.top3, picks.waiting), iphoneFirstRight: rate(picks.phoneFirst, picks.waiting), iphoneInTopThree: rate(picks.phoneTop3, picks.waiting) },
     byPlace: Object.fromEntries([...byPlace].sort((a, b) => b[1].saves - a[1].saves).map(([k, t]) => [k, { saves: t.saves, right: t.right, review: t.review, wrong: t.wrong }])),
     skipped,
   };
@@ -153,6 +187,7 @@ export function report(s) {
     row('Lifestyle views (recipe, workout…)', s.lifestyleViews),
     row('Collections', s.collections),
     `  Waiting in Review for a collection   ${String(s.picks.waiting).padStart(4)} saves   first tile right ${pct(s.picks.firstRight)}   right one in three tiles ${pct(s.picks.inTopThree)}`,
+    `    as the iPhone Share sheet draws them (with your last-used and most-used)   first ${pct(s.picks.iphoneFirstRight)}   in three ${pct(s.picks.iphoneInTopThree)}`,
     '  By place (right / Review / wrong):',
     ...Object.entries(s.byPlace).map(([k, t]) => `    ${k.padEnd(28)} ${String(t.saves).padStart(4)}   ${t.right} / ${t.review} / ${t.wrong}`),
     `  Left out: ${s.skipped.notInstagram} not from Instagram, ${s.skipped.noCaption} with no caption, ${s.skipped.inReview} still in Review`,

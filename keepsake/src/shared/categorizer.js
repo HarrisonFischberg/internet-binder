@@ -539,6 +539,8 @@ export function classify(product, context = {}) {
 
   const fields = fieldsOf(product);
   const candidates = buildCandidates(collections, prefs, settings);
+  // Lab only (tile order): the ranking the tiles are drawn from, once there is one.
+  let tileRanking = null;
 
   // 1. Instagram collection name that matches an existing collection => direct hit.
   const igName = product?.instagram?.collectionName;
@@ -634,6 +636,7 @@ export function classify(product, context = {}) {
   const alternatives = ranked.slice(0, 4).map((r) => ({
     collectionId: r.cand.id, collectionName: r.cand.name, taxonomyKey: r.cand.taxonomyKey, score: Math.round(r.score * 10) / 10, isNew: r.cand.virtual,
   }));
+  if (LAB.tiles) tileRanking = ranked;
 
   if (!ranked.length) {
     return finish({
@@ -705,8 +708,96 @@ export function classify(product, context = {}) {
 
   function finish(result) {
     result.confidence = Math.round(result.confidence * 100) / 100;
+    if (LAB.tiles && tileRanking) {
+      // What stays first: the collection it files to, or the two your keywords tied between.
+      const pin = !result.isInbox ? [result.collectionId] : result.suggested && result.confidence === 0.5 && /^Your keywords match both/.test(result.reason) ? result.alternatives.slice(0, 2).map((a) => a.collectionId) : [];
+      result.alternatives = labTiles(tileRanking, pin, prefs, collections, product);
+      if (result.isInbox && !pin.length && result.suggested !== undefined) result.suggested = result.alternatives.find((a) => !a.prior) || null;
+    }
     return result;
   }
+}
+
+// --- lab: the order of the tiles when the sorter isn't sure ------------------------------------------
+// LAB.tiles turns these on; LAB.tileFill (how many of your collections to offer, filling past the
+// evidence with the ones you use most), LAB.tilePrior ('mass' | 'creator' | 'recent' | 'mix'),
+// LAB.tileRecentWeight, LAB.tileRecentHalf (moves), LAB.tileRerank (how far the prior moves a
+// collection with evidence), LAB.tileTieBreak (equal scores go to the one you use more).
+const priorCache = new WeakMap();
+function tilePriors(prefs, collections) {
+  const learned = prefs?.learnedKeywords || {};
+  const log = Array.isArray(prefs?.corrections) ? prefs.corrections : [];
+  const key = learned;
+  const cached = priorCache.get(key);
+  const sig = `${log.length}|${log[log.length - 1]?.at || ''}|${collections.length}|${LAB.tilePrior}|${LAB.tileRecentWeight}|${LAB.tileRecentHalf}`;
+  if (cached && cached.sig === sig) return cached.prior;
+  const ids = new Set(collections.map((c) => c.id));
+  const mass = new Map();
+  const who = new Map();
+  for (const term in learned) {
+    const entry = learned[term];
+    const creator = term.charCodeAt(0) === 64; // '@'
+    for (const id in entry) {
+      const w = entry[id];
+      if (!(w > 0) || !ids.has(id)) continue;
+      mass.set(id, (mass.get(id) || 0) + w);
+      if (creator) who.set(id, (who.get(id) || 0) + w);
+    }
+  }
+  const recent = new Map();
+  const half = Number(LAB.tileRecentHalf) || 10;
+  for (let k = log.length - 1, n = 0; k >= 0 && n < 60; k--, n++) {
+    const to = log[k]?.to;
+    if (to && ids.has(to)) recent.set(to, (recent.get(to) || 0) + 0.5 ** (n / half));
+  }
+  const share = (m) => {
+    const total = [...m.values()].reduce((a, b) => a + b, 0);
+    return (id) => (total ? (m.get(id) || 0) / total : 0);
+  };
+  const ms = share(mass); const ws = share(who); const rs = share(recent);
+  const kind = LAB.tilePrior || 'mix';
+  const rw = LAB.tileRecentWeight ?? 0.5;
+  const base = kind === 'creator' ? (who.size ? ws : ms) : ms;
+  const prior = new Map();
+  for (const id of ids) {
+    const v = kind === 'recent' ? rs(id) : base(id) + (kind === 'mix' ? rw * rs(id) : 0);
+    if (v > 0) prior.set(id, v);
+  }
+  priorCache.set(key, { sig, prior });
+  return prior;
+}
+
+function labTiles(ranked, pin, prefs, collections, product) {
+  const prior = tilePriors(prefs, collections);
+  const p = (id) => (id ? prior.get(id) || 0 : 0);
+  const top = ranked[0]?.score || 0;
+  const lambda = Number(LAB.tileRerank) || 0;
+  const scored = ranked.map((r) => ({ r, s: r.score + lambda * top * p(r.cand.id) }));
+  scored.sort((a, b) => b.s - a.s || (LAB.tileTieBreak ? Number(LAB.tileTieBreak) * (p(b.r.cand.id) - p(a.r.cand.id)) : 0));
+  const out = [];
+  const seen = new Set();
+  const push = (a) => {
+    const k = a.collectionId || `new:${a.taxonomyKey}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    out.push(a);
+  };
+  const alt = (r) => ({ collectionId: r.cand.id, collectionName: r.cand.name, taxonomyKey: r.cand.taxonomyKey, score: Math.round(r.score * 10) / 10, isNew: r.cand.virtual });
+  for (const id of pin) {
+    const r = ranked.find((x) => x.cand.id === id);
+    if (r) push(alt(r));
+  }
+  for (const { r } of scored) if (out.length < 4) push(alt(r));
+  const want = Number(LAB.tileFill) || 0;
+  const real = () => out.filter((a) => a.collectionId).length;
+  if (real() < want) {
+    const byUse = collections.filter((c) => p(c.id) > 0).sort((a, b) => p(b.id) - p(a.id));
+    for (const c of byUse) {
+      if (real() >= want) break;
+      push({ collectionId: c.id, collectionName: c.name, taxonomyKey: c.taxonomyKey || null, score: 0, isNew: false, prior: true });
+    }
+  }
+  return out;
 }
 
 function describeWhy(why) {
