@@ -1,9 +1,6 @@
-Saving from other apps is quicker to file:
+A faster, lighter Binder:
 
-- When Binder isn't sure where a save goes, the three choices now include the collection you used last. You often save a few things in a row to the same place, so it is one tap away.
-- Everyday words in a caption no longer send a post to Workouts or Recipes by mistake.
-
-A tidier Wish List:
-
-- Only real things to buy land on the Wish List. Posts about trips, food or ideas stay as posts.
-- Posts you took off the Wish List go back to being plain posts, in the collection they were in.
+- Saving from other apps is quicker. Binder now does far less work to decide where a save goes.
+- The Wish List opens faster, and search keeps up as you type, even with a large library.
+- Your library takes about half the space on your device. Pictures kept with your saves are now stored once instead of twice. The first time you open this version, Binder tidies this up in the background, and nothing about your saves changes.
+- The Wish List shows that it is loading instead of an empty screen, with a Try again button if something goes wrong.
