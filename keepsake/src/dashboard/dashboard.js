@@ -3061,8 +3061,9 @@ function topSuggestions(cls, collections, counts, filing = null) {
   // What AI picked but left for you to confirm (shared/filing.js) comes first.
   const ai = filing?.outcome === 'review' && collections.find((c) => c.id === filing.collectionId);
   if (ai) add({ collectionId: ai.id, collectionName: ai.name, isNew: false });
+  // A tile the sorter only padded from what it learned (prior) gives way to your real counts below.
   for (const a of cls.alternatives || []) {
-    if (a.isNew ? a.taxonomyKey : a.collectionId) add(a);
+    if (!a.prior && (a.isNew ? a.taxonomyKey : a.collectionId)) add(a);
   }
   const byUse = [...collections].sort((a, b) => (counts.get(b.id) || 0) - (counts.get(a.id) || 0));
   for (const c of byUse) add({ collectionId: c.id, collectionName: c.name, isNew: false });

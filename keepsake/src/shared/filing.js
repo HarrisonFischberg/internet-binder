@@ -99,7 +99,7 @@ export function planFiling(item, answer, collections, { at = nowIso(), scope = '
 export function agreedOnDevice(item, answer, collections, prefs, settings) {
   if (!answer?.onDevice || !answer.collectionId || answer.needsReview) return answer;
   const local = classify(item, { collections, prefs, settings: { ...settings, autoCreateCollections: false } });
-  const pick = local.collectionId || local.suggested?.collectionId || (local.alternatives || []).find((a) => a.collectionId)?.collectionId || null;
+  const pick = local.collectionId || local.suggested?.collectionId || (local.alternatives || []).find((a) => a.collectionId && !a.prior)?.collectionId || null;
   return pick === answer.collectionId ? answer : { ...answer, needsReview: true, uncertainty: `Apple Intelligence suggests ${answer.collectionName || 'a collection'}, but the sorter ${pick ? 'disagrees' : 'isn’t sure'}` };
 }
 
