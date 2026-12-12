@@ -10,6 +10,9 @@
 //        [--max-usd 0.50] [--max-requests 200]
 //        [--write <file>]           save the scores (no titles or collection names)
 //        [--json]
+//        [--device <apple-model binary>]   score Apple's model on this Mac instead of Claude: nothing
+//                                   is sent and no key is read. Build the helper first:
+//                                   swiftc -O tools/qa/apple-model.swift -o /tmp/apple-model
 //
 // Without --env nothing is sent: it shows how many saves would be read, the sorter's first tile on
 // them, and the most the run could cost.
@@ -26,6 +29,8 @@
 // Your key comes only from the --env file (chmod 600); nothing here prints or writes it.
 
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { casesFrom, defaultSince } from './scorecard.mjs';
@@ -36,6 +41,7 @@ import { saveCapture } from '../../keepsake/src/shared/capture.js';
 import { kindOf, hasOwnView } from '../../keepsake/src/shared/kinds.js';
 import { learnFromSaves, emptyPrefs } from '../../keepsake/src/shared/categorizer.js';
 import { suggestHomes, SHEET_READ } from '../../keepsake/src/shared/filing.js';
+import { setLocalModel } from '../../keepsake/src/ai/provider.js';
 
 // The ways of asking, by name. now: what ships (SHEET_READ).
 export const SETTINGS = {
@@ -70,7 +76,10 @@ function examplesFrom(saves) {
   return by;
 }
 
-export async function sheetRead(data, { since = '', limit = 40, settings = ['now', 'low', 'low-off', 'medium-off'], key = '', maxUsd = 0.5, maxRequests = 200, now = () => performance.now() } = {}) {
+export async function sheetRead(data, { since = '', limit = 40, settings = ['now', 'low', 'low-off', 'medium-off'], key = '', device = null, maxUsd = 0.5, maxRequests = 200, now = () => performance.now() } = {}) {
+  // device: respond({ system, userText, maxTokens }) gives text, standing in for the phone's model. It is
+  // scored alone, with no key in play, as the share sheet asks it when Claude isn't the reader.
+  if (device) { key = ''; settings = ['apple']; }
   const { cases, library } = casesFrom(data);
   const from = since || defaultSince(cases);
   const past = cases.filter((c) => c.at.slice(0, 10) < from);
@@ -86,18 +95,19 @@ export async function sheetRead(data, { since = '', limit = 40, settings = ['now
 
   const lessons = past.map((c) => ({ ...sharedProduct(c.evidence, 'page'), host: 'www.instagram.com', collectionId: c.want.collection ? idOf.get(c.want.collection) : null, kind: c.want.view || 'link' }));
   const prefs = learnFromSaves(lessons, emptyPrefs());
-  const live = !!key;
-  const { store } = await libraryFor({ collections: library.collections, prefs, settings: { ai: { on: live, provider: 'anthropic', preferKey: true } }, secret: key });
+  const live = !!key || !!device;
+  const { store } = await libraryFor({ collections: library.collections, prefs, settings: { ai: { on: live, provider: 'anthropic', preferKey: !!key } }, secret: key });
+  if (device) setLocalModel({ ready: () => true, respond: device });
 
   const tallies = Object.fromEntries(settings.map((n) => [n, { reads: 0, answered: 0, firstRight: 0, topThree: 0, sure: 0, sureRight: 0, ms: [], errors: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0 }]));
   const sorter = { reads: 0, firstRight: 0, topThree: 0 };
   // Every setting reads a save, or none does: a save starts only when the budget covers all of them at their most.
-  const mostPerSave = settings.reduce((sum, n) => sum + mostPerRead(SETTINGS[n]), 0);
-  const net = live ? recordNetwork({ maxRequests, maxUsd, keys: { k: key } }) : null;
+  const mostPerSave = device ? 0 : settings.reduce((sum, n) => sum + mostPerRead(SETTINGS[n]), 0);
+  const net = key ? recordNetwork({ maxRequests, maxUsd, keys: { k: key } }) : null;
   // Tokens and cost of each request, put down to the setting that sent it (one request at a time).
   let current = null;
   const counted = globalThis.fetch;
-  if (live) {
+  if (key) {
     globalThis.fetch = async (url, init) => {
       let res;
       try { res = await counted(url, init); } catch (e) { if (tallies[current] && !net.stopped) tallies[current].errors++; throw e; }
@@ -124,7 +134,7 @@ export async function sheetRead(data, { since = '', limit = 40, settings = ['now
       const inView = hasOwnView(kind);
       const inReview = !inView && (item.needsReview || !item.collectionId);
       const wantId = c.want.collection ? idOf.get(c.want.collection) : null;
-      if (live && !stopped && wantId && inReview && sorter.reads < limit && kind !== 'product') {
+      if (key && !stopped && wantId && inReview && sorter.reads < limit && kind !== 'product') {
         const spent = net.summary();
         if (spent.usd + mostPerSave > maxUsd) stopped = `cost budget ($${maxUsd}) would be passed by the next save`;
         else if (spent.requests + settings.length > maxRequests) stopped = `request budget (${maxRequests}) would be passed by the next save`;
@@ -145,8 +155,8 @@ export async function sheetRead(data, { since = '', limit = 40, settings = ['now
             t.reads++;
             const started = now();
             // A failed request leaves the tiles as the sorter ordered them (suggestHomes answers null).
-            const got = await suggestHomes(store, item.id, { examples, read: SETTINGS[name], deviceAllowed: false, deadlineMs: 60000, fallbackMs: 0 });
-            if (net.stopped) throw new Error(`QA budget passed mid-save: ${net.stopped}`); // can't happen: checked before the save
+            const got = await suggestHomes(store, item.id, { examples, read: SETTINGS[name], deviceAllowed: !!device, deadlineMs: 60000, fallbackMs: device ? 60000 : 0 });
+            if (net?.stopped) throw new Error(`QA budget passed mid-save: ${net.stopped}`); // can't happen: checked before the save
             t.ms.push(now() - started);
             {
               if (got?.ids?.length) {
@@ -172,8 +182,9 @@ export async function sheetRead(data, { since = '', limit = 40, settings = ['now
       if (wantId) known.push(exampleOf(c, true));
     }
   } finally {
-    if (live) globalThis.fetch = counted;
+    if (key) globalThis.fetch = counted;
     net?.restore();
+    if (device) setLocalModel(null);
   }
   const scores = Object.fromEntries(Object.entries(tallies).map(([n, t]) => [n, {
     setting: SETTINGS[n], reads: t.reads, answered: t.answered,
@@ -185,7 +196,7 @@ export async function sheetRead(data, { since = '', limit = 40, settings = ['now
     usdPer100: t.reads ? Math.round((t.usd / t.reads) * 100 * 10000) / 10000 : null,
   }]));
   return {
-    format: 'sheet-read-1', since: from, learnedFrom: past.length, live,
+    format: 'sheet-read-1', since: from, learnedFrom: past.length, live, reader: device ? 'apple' : 'claude',
     sorter: { reads: sorter.reads, firstRight: rate(sorter.firstRight, sorter.reads), inTopThree: rate(sorter.topThree, sorter.reads) },
     settings: scores, mostItCouldCost: Math.round(sorter.reads * mostPerSave * 10000) / 10000,
     spent: net ? net.summary().usd : 0,
@@ -206,12 +217,31 @@ export function report(s) {
     return out.join('\n');
   }
   for (const [name, t] of Object.entries(s.settings)) {
-    out.push(`  Claude Haiku, ${name.padEnd(10)} ${String(t.reads).padStart(4)} reads   first tile right ${pct(t.firstRight)}   in three ${pct(t.inTopThree)}   wrong when sure ${pct(t.wrongWhenSure)}   p50 ${ms(t.p50ms)}  p90 ${ms(t.p90ms)}   in time ${pct(t.inTimeForTiles)}   $${(t.usdPer100 ?? 0).toFixed(3)}/100${t.errors ? `   ${t.errors} errors` : ''}`);
+    out.push(`  ${s.reader === 'apple' ? 'Apple, on this Mac     ' : `Claude Haiku, ${name.padEnd(10)}`} ${String(t.reads).padStart(4)} reads   first tile right ${pct(t.firstRight)}   in three ${pct(t.inTopThree)}   wrong when sure ${pct(t.wrongWhenSure)}   p50 ${ms(t.p50ms)}  p90 ${ms(t.p90ms)}   in time ${pct(t.inTimeForTiles)}   $${(t.usdPer100 ?? 0).toFixed(3)}/100${t.errors ? `   ${t.errors} errors` : ''}`);
   }
   out.push('  (in time: answered within 4 seconds, before most taps on a tile. Cache reads, by setting: ' + Object.entries(s.settings).map(([n, t]) => `${n} ${t.tokens.cacheRead}`).join(', ') + ' tokens)');
-  out.push(`  Spent about $${s.spent.toFixed(4)} in all.`);
+  out.push(s.reader === 'apple' ? '  Nothing was sent. A Mac answers faster than a phone, so read the times as a floor.' : `  Spent about $${s.spent.toFixed(4)} in all.`);
   if (s.stopped) out.push(`  Stopped early: ${s.stopped}`);
   return out.join('\n');
+}
+
+// Apple's model through tools/qa/apple-model.swift, kept running: one JSON line in, one out, in turn.
+function appleModel(binary) {
+  const child = spawn(binary, [], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const lines = createInterface({ input: child.stdout });
+  const waiting = [];
+  const fail = (e) => { while (waiting.length) waiting.shift().reject(e); };
+  lines.on('line', (line) => {
+    const w = waiting.shift();
+    if (!w) return;
+    try { const r = JSON.parse(line); if (r.error) w.reject(new Error(r.error)); else w.resolve(String(r.text || '')); } catch (e) { w.reject(e); }
+  });
+  child.on('error', fail);
+  child.on('exit', () => fail(new Error('the Apple model helper stopped')));
+  return {
+    respond: (req) => new Promise((resolve, reject) => { waiting.push({ resolve, reject }); child.stdin.write(JSON.stringify(req) + '\n'); }),
+    close: () => child.stdin.end(),
+  };
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
@@ -232,8 +262,10 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
     keys = env.keys;
     key = env.keys.ANTHROPIC_API_KEY;
   }
+  const helper = args.device && args.device !== true ? appleModel(args.device) : null;
   try {
     const s = await sheetRead(JSON.parse(readFileSync(args.export, 'utf8')), {
+      device: helper?.respond,
       since: args.since === true ? '' : args.since || '', limit: Number(args.limit || 40), settings, key,
       maxUsd: Number(args['max-usd'] || 0.5), maxRequests: Number(args['max-requests'] || 200),
     });
@@ -244,6 +276,8 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
     }
   } catch (e) {
     console.error(redact(e?.stack || e, keys));
-    process.exit(1);
+    process.exitCode = 1;
+  } finally {
+    helper?.close();
   }
 }
