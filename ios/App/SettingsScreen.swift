@@ -145,7 +145,7 @@ struct SettingsScreen: View {
             .onAppear { model.workHost = .settings }
             .onDisappear { model.workHost = .root }
             .confirmationDialog("Fix all \(model.saves.count) saves with AI?", isPresented: $fixingAll, titleVisibility: .visible) {
-                Button("Fix everything") { Task { await model.fixWithAI(model.saves, screen: true) } }
+                Button("Fix everything") { Task { await model.fixWithAI(model.saves) } }
             } message: {
                 Text("\(model.aiReadsAgain) Every change can be undone.")
             }
