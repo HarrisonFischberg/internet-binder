@@ -48,6 +48,7 @@ function topicWordsFor(collection) {
 // Switches for trying sorter ideas side by side (tools/qa/sorter-lab.mjs). Always empty in the app,
 // where the engine runs exactly as written; the lab sets one variant at a time.
 export const LAB = {};
+const labOn = () => { for (const k in LAB) return true; return false; };
 export function setSorterLab(options = {}) {
   for (const k of Object.keys(LAB)) delete LAB[k];
   Object.assign(LAB, options || {});
@@ -539,6 +540,8 @@ export function classify(product, context = {}) {
 
   const fields = fieldsOf(product);
   const candidates = buildCandidates(collections, prefs, settings);
+  // What the lab looks at when it tries other ways to be sure (tools/qa/calibration-curve.mjs); null in the app.
+  let feat = null;
 
   // 1. Instagram collection name that matches an existing collection => direct hit.
   const igName = product?.instagram?.collectionName;
@@ -584,6 +587,8 @@ export function classify(product, context = {}) {
   const userScores = candidates.map(() => 0);
   // The different phrases of a collection's topic that matched ("Claude Code", "AI agent" for AI).
   const topicHits = candidates.map(() => new Set());
+  // Points by kind of evidence (built-in words, learned words, the account, your keywords), for the lab.
+  const kindPts = labOn() ? candidates.map(() => ({})) : null;
   const seen = new Set();
   const tally = (m) => {
     const key = `${m.candidateIndex}|${m.field}|${m.keyword}`;
@@ -593,6 +598,14 @@ export function classify(product, context = {}) {
     scores[m.candidateIndex] += fw * m.weight;
     if (m.kind === 'user') userScores[m.candidateIndex] += fw * m.weight;
     if (m.kind === 'topic') topicHits[m.candidateIndex].add(m.keyword);
+    if (kindPts) {
+      const k = evidenceFamily(m);
+      const pts = kindPts[m.candidateIndex];
+      pts[k] = (pts[k] || 0) + fw * m.weight;
+      const wk = `${k}:${m.keyword}`;
+      (pts.words ||= new Map()).set(wk, (pts.words.get(wk) || 0) + fw * m.weight);
+      (pts.fields ||= new Set()).add(m.field);
+    }
     if (IDENTITY_FIELDS.has(m.field) || IDENTITY_KINDS.has(m.kind)) identified[m.candidateIndex] = true;
     if (explain[m.candidateIndex].length < 4) explain[m.candidateIndex].push(m);
   };
@@ -662,13 +675,14 @@ export function classify(product, context = {}) {
   const rivalry = ranked.slice(1).reduce((max, r) => Math.max(max, r.score * (r.identified || !top.identified ? 0.5 : 0.15)), 0);
   let confidence = (top.score - rivalry) / (top.score + 3);
   confidence = Math.max(0, Math.min(0.98, confidence));
+  feat = labOn() ? { raw: confidence, rivalry } : null;
   // A single low-weight regular keyword should never look confident.
   if (top.score < 3) confidence = Math.min(confidence, 0.35);
   // A collection's keywords are the user's own words: when one matched the winner, trust it.
   if (top.userScore > 0) confidence = Math.max(confidence, 0.85);
   // A collection named for a topic ("AI", "Food") is your own word too: three different phrases of that
   // topic ("Claude Code", "AI agent", "prompts"), with no close rival, say what the save is about.
-  else if (top.topicHits >= 3 && rivalry <= top.score * 0.25) confidence = Math.max(confidence, 0.8);
+  else if (top.topicHits >= 3 && rivalry <= top.score * 0.25) { confidence = Math.max(confidence, 0.8); if (feat) feat.topicFloor = true; }
 
   // A post is filed on more than one everyday word. Its text is a caption, where a single learned word
   // ("step", "guess") turns up by chance; a product's title is its name, where one word ("headlamp") says
@@ -677,7 +691,8 @@ export function classify(product, context = {}) {
   // One that names it outright is enough: your keyword, the collection's name or topic, a built-in
   // strong word, or an account you've filed here at least twice and nowhere else to speak of. Otherwise
   // the pick waits in Review as the suggestion.
-  if ((product?.instagram || isSocialHost(product?.host || '')) && top.userScore === 0 && top.topicHits === 0) {
+  const social = !!(product?.instagram || isSocialHost(product?.host || ''));
+  if (social && top.userScore === 0 && top.topicHits === 0) {
     const mine = all.filter((m) => candidates[m.candidateIndex] === top.cand);
     const single = (m) => !(m.kind === 'learned' && m.keyword.includes(' '));
     const words = new Set(mine.filter(single).map((m) => m.keyword));
@@ -685,9 +700,25 @@ export function classify(product, context = {}) {
     const who = (prefs.learnedKeywords || {})[fields.creator];
     const account = !!who && top.cand.id && who[top.cand.id] >= 2 * LESSON.light && learnedWeight(who, top.cand.id) >= 0.75 * who[top.cand.id];
     const named = account || mine.some((m) => m.kind === 'strong' || m.kind === 'name' || m.field === 'instagramCollection');
-    if (!named && (words.size < 2 || !leading)) confidence = Math.min(confidence, threshold - 0.05);
+    if (feat) Object.assign(feat, { words: words.size, leading, account, named });
+    if (!named && (words.size < 2 || !leading)) { confidence = Math.min(confidence, threshold - 0.05); if (feat) feat.socialCap = true; }
     // An account you always file in one place is as good as your own keyword, when nothing else argues.
-    else if (account && confidence >= threshold) confidence = Math.max(confidence, AUTO_FILE_CONFIDENCE);
+    else if (account && confidence >= threshold) { if (feat) feat.accountBoost = confidence < AUTO_FILE_CONFIDENCE; confidence = Math.max(confidence, AUTO_FILE_CONFIDENCE); }
+  }
+  if (feat) {
+    const ix = (r) => candidates.indexOf(r.cand);
+    const second = ranked[1];
+    Object.assign(feat, {
+      top: top.cand.name, topId: top.cand.id, topVirtual: top.cand.virtual, topScore: top.score, topIdentified: top.identified,
+      userScore: top.userScore, topicHits: top.topicHits, topBuiltIn: (top.cand.strong.length + top.cand.regular.length) > 0,
+      topKinds: kindPts[ix(top)], topWords: evidenceWords(kindPts[ix(top)], LAB.minLearned || 0), second: second ? second.cand.name : null, secondScore: second ? second.score : 0,
+      secondIdentified: second ? second.identified : false, secondKinds: second ? kindPts[ix(second)] : {}, nRanked: ranked.length, social,
+      outs: (prefs.corrections || []).slice(-(LAB.calOuts?.window || 50)).filter((c) => c && c.from && c.from === top.cand.id).length,
+      ins: (prefs.corrections || []).filter((c) => c && c.to === top.cand.id).length,
+      moves: (prefs.corrections || []).length,
+      catchAll: LAB.calCatchAll ? learnedSpread(prefs, top.cand.id) : 0,
+    });
+    confidence = calibrate(confidence, feat, threshold);
   }
   const reason = describeWhy(top.why);
   if (confidence < threshold) {
@@ -705,8 +736,102 @@ export function classify(product, context = {}) {
 
   function finish(result) {
     result.confidence = Math.round(result.confidence * 100) / 100;
+    if (LAB.trace) LAB.trace({ ...(feat || {}), confidence: result.confidence, isInbox: result.isInbox, collectionName: result.collectionName }, product);
     return result;
   }
+}
+
+// Which kind of evidence a match is: the account, your keyword, a learned word, or a built-in word.
+function evidenceFamily(m) {
+  if (m.field === 'creator') return 'creator';
+  return m.kind;
+}
+
+// The different words behind a candidate's points, by family ({ builtIn, learned, creator, user }). A
+// learned pair repeats its two words, and the same word twice ("bak*" and "bake") is one piece of
+// evidence, so neither counts again. A learned word counts only with at least `minLearned`
+// points (an everyday word you once filed here pulls a little everywhere).
+function evidenceWords(pts, minLearned = 0) {
+  const out = { builtIn: 0, learned: 0, creator: 0, user: 0, fields: pts?.fields ? [...pts.fields] : [], list: [] };
+  const entries = [...(pts?.words || new Map())].map(([w, p]) => {
+    const fam = w.slice(0, w.indexOf(':'));
+    const raw = w.slice(fam.length + 1);
+    return { fam, text: raw.replace(/\*$/, ''), wild: raw.endsWith('*'), p };
+  }).filter((e) => !(e.fam === 'learned' && e.text.includes(' ')) && !(e.fam === 'learned' && e.p < minLearned));
+  // The same word twice (a built-in word that is also the topic's), or a word ending a wildcard matched.
+  const same = (e, o) => o.text === e.text || (e.wild && o.text.startsWith(e.text)) || (o.wild && e.text.startsWith(o.text));
+  for (const [i, e] of entries.entries()) {
+    if (e.fam !== 'creator' && entries.some((o, j) => j < i && o.fam !== 'creator' && same(e, o))) continue;
+    const fam = BUILT_IN_KINDS.has(e.fam) ? 'builtIn' : e.fam;
+    out[fam] = (out[fam] || 0) + 1;
+    out.list.push(`${e.fam}:${e.text}`);
+  }
+  out.distinct = out.builtIn + out.learned + out.creator + out.user;
+  out.families = ['builtIn', 'learned', 'creator', 'user'].filter((k) => out[k] > 0).length;
+  return out;
+}
+
+// Lab only: other ways to say how sure the sorter is, each behind a LAB switch (variants in
+// tools/qa/sorter-variants.mjs, trade-off in tools/qa/calibration-curve.mjs). `confidence` is the shipped
+// one; `f` is what classify saw (top and runner-up, their evidence by family, the overrides that fired).
+function calibrate(confidence, f, threshold) {
+  let c = confidence;
+  if (f.top === null || f.top === undefined) return c;
+  const words = f.topWords || {};
+  // A post your keyword or an account you always file in one place speaks for is left as it is.
+  const vouched = f.userScore > 0 || f.account;
+  const post = f.social && !vouched;
+  const review = threshold - 0.05;
+  // One word, however many fields it shows up in (a post's first line is also its caption), is one piece
+  // of evidence: "business" in a reel about a trip, "audiobook" in a reading tip.
+  if (LAB.calSingleWord && post && words.distinct <= 1) c = Math.min(c, review);
+  // How sure, from how many different words say the same place and how far ahead it is, not from how
+  // many points they add up to (a word in the first line already counts three times).
+  if (LAB.calBreadth && post && !f.socialCap && f.topScore >= 3) {
+    const table = LAB.calBreadth;
+    const d = Math.max(1, Math.min(words.distinct || 0, table.length));
+    if (d <= 1) c = Math.min(c, review);
+    else {
+      c = table[d - 1] * (1 - f.rivalry / f.topScore);
+      if (f.topicFloor) c = Math.max(c, 0.8);
+    }
+  }
+  // Built-in words say one place and what you've taught it says another: ask.
+  if (LAB.calDisagree && post) {
+    const tk = f.topKinds || {}; const sk = f.secondKinds || {};
+    const mine = (tk.learned || 0) + (tk.creator || 0); const theirs = (sk.learned || 0) + (sk.creator || 0);
+    if (theirs >= LAB.calDisagree && theirs > mine) c = Math.min(c, AUTO_FILE_CONFIDENCE - 0.05);
+  }
+  // A collection you've recently had to move saves out of (a wrong filing you corrected) needs more.
+  if (LAB.calOuts && !vouched && f.outs > 0) c -= Math.min(LAB.calOuts.max ?? 0.15, (LAB.calOuts.each ?? 0.05) * f.outs);
+  // A catch-all ("Interesting", "Nice products"): a collection most of whose learned words are shared with
+  // other places. What it learned pulls everything a little, so it files only on more than one word.
+  if (LAB.calCatchAll && post && f.catchAll >= (LAB.calCatchAll.share ?? 0.6) && (words.distinct || 0) < (LAB.calCatchAll.words ?? 3)) c = Math.min(c, AUTO_FILE_CONFIDENCE - 0.05);
+  if (LAB.calShift) c -= LAB.calShift;
+  return Math.max(0, Math.min(0.98, c));
+}
+
+// How much of a collection's learned weight sits in words it shares with other places (0..1): high for
+// a catch-all. Worked out once per prefs object.
+const spreadCache = new WeakMap();
+function learnedSpread(prefs, id) {
+  const lk = prefs?.learnedKeywords;
+  if (!lk || !id) return 0;
+  let byId = spreadCache.get(lk);
+  if (!byId) {
+    const shared = {}; const total = {};
+    for (const entry of Object.values(lk)) {
+      const sum = Object.values(entry).reduce((a, v) => a + (v > 0 ? v : 0), 0);
+      for (const [cid, w] of Object.entries(entry)) {
+        if (!(w > 0)) continue;
+        total[cid] = (total[cid] || 0) + w;
+        if (w / sum < 0.5) shared[cid] = (shared[cid] || 0) + w;
+      }
+    }
+    byId = Object.fromEntries(Object.keys(total).map((cid) => [cid, (shared[cid] || 0) / total[cid]]));
+    spreadCache.set(lk, byId);
+  }
+  return byId[id] || 0;
 }
 
 function describeWhy(why) {
