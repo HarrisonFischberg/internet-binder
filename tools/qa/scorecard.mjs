@@ -72,7 +72,9 @@ export async function score(data, { since = '' } = {}) {
   const idOf = new Map(library.collections.map((c) => [c.name, c.id]));
 
   // What the library had taught the sorter by that day.
-  const lessons = past.map((c) => ({ ...sharedProduct(c.evidence, 'page'), host: 'www.instagram.com', collectionId: c.want.collection ? idOf.get(c.want.collection) : null, kind: c.want.view || 'link' }));
+  // `checked`: you placed or checked it yourself. The app's lesson ignores it (a save you moved taught
+  // the sorter when you moved it); the lab's learnCheckedWeight / learnAutoWeight read it.
+  const lessons = past.map((c) => ({ ...sharedProduct(c.evidence, 'page'), host: 'www.instagram.com', collectionId: c.want.collection ? idOf.get(c.want.collection) : null, kind: c.want.view || 'link', checked: c.checked }));
   const prefs = learnFromSaves(lessons, emptyPrefs());
   const { store } = await libraryFor({ collections: library.collections, prefs });
 

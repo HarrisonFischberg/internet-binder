@@ -445,12 +445,24 @@ function taughtElsewhere(matched, candidateId, learned) {
   return claimed(stems.join(' ')) || (stems.length > 1 && stems.every(claimed));
 }
 
+// Whether a library has learned any words, worked out once per prefs: its learned words run to
+// thousands, and this is asked for every collection of every save (listing them each time cost a big
+// library more than the rest of the sorting).
+const anyLearned = new WeakMap();
+const hasAny = (o) => {
+  if (!o || typeof o !== 'object') return false;
+  if (anyLearned.has(o)) return true;
+  // Only a yes is kept: an empty object costs nothing to ask again, and may be filled later.
+  for (const k in o) { anyLearned.set(o, true); return true; } // eslint-disable-line no-unused-vars
+  return false;
+};
+
 function collectMatches(candidate, candidateIndex, fields, prefs, recent = new Map()) {
   const matches = [];
   // What a learned word is worth here: its weight, more while your latest move of a save with that word
   // is fresh and came here, less while it's fresh and was moved out of here (recentLessons).
   const learnedHere = (g) => {
-    const w = learnedWeight((prefs?.learnedKeywords || {})[g], candidate.id);
+    const w = learnedWeight((prefs?.learnedKeywords || {})[g], candidate.id, massOf(prefs));
     const last = recent.get(g);
     if (!last || !(w > 0)) return w;
     if (last.to === candidate.id) return w + RECENT_WEIGHT * last.fresh;
@@ -458,7 +470,7 @@ function collectMatches(candidate, candidateIndex, fields, prefs, recent = new M
     return last.from === candidate.id ? w * (1 - last.fresh) : w;
   };
   const learnedWords = prefs?.learnedKeywords || {};
-  const hasLearned = Object.keys(learnedWords).length > 0;
+  const hasLearned = hasAny(learnedWords);
   const add = (field, keyword, matched, weight, kind) => {
     // Built-in words give way to what you've taught it; your own keywords never do.
     if (hasLearned && BUILT_IN_KINDS.has(kind) && taughtElsewhere(matched, candidate.id, learnedWords)) return;
@@ -496,8 +508,8 @@ function collectMatches(candidate, candidateIndex, fields, prefs, recent = new M
       }
     }
     // Learned keyword → collection weights (from the user's corrections)
-    const learned = prefs?.learnedKeywords || {};
-    if (candidate.id && Object.keys(learned).length) {
+    const learned = learnedWords;
+    if (candidate.id && hasLearned) {
       const stems = tokenize(text).map(stem);
       const grams = new Set(stems);
       for (let i = 0; i < stems.length - 1; i++) grams.add(`${stems[i]} ${stems[i + 1]}`);
@@ -683,7 +695,11 @@ export function classify(product, context = {}) {
     const words = new Set(mine.filter(single).map((m) => m.keyword));
     const leading = mine.some((m) => single(m) && (m.field === 'title' || m.field === 'creator' || m.kind !== 'learned'));
     const who = (prefs.learnedKeywords || {})[fields.creator];
-    const account = !!who && top.cand.id && who[top.cand.id] >= 2 * LESSON.light && learnedWeight(who, top.cand.id) >= 0.75 * who[top.cand.id];
+    const account = !!who && top.cand.id && who[top.cand.id] >= 2 * LESSON.light && (labLearning()
+      // Lab: with counts stored past the cap, "at least three quarters of it here" is the share itself
+      // (the same test as below while a weight is at most the cap).
+      ? who[top.cand.id] / positiveTotal(who) >= 0.75
+      : learnedWeight(who, top.cand.id) >= 0.75 * who[top.cand.id]);
     const named = account || mine.some((m) => m.kind === 'strong' || m.kind === 'name' || m.field === 'instagramCollection');
     if (!named && (words.size < 2 || !leading)) confidence = Math.min(confidence, threshold - 0.05);
     // An account you always file in one place is as good as your own keyword, when nothing else argues.
@@ -737,11 +753,69 @@ function describeWhy(why) {
 // word's weight that collection holds. A word you file in one place ("espresso" → Coffee) pulls at
 // full strength; one that turns up everywhere ("set", "pack", "black") pulls each place only a little,
 // so lots of everyday choices don't drown out the words that mean something.
-function learnedWeight(entry, collectionId) {
+function learnedWeight(entry, collectionId, mass = null) {
   const w = entry && entry[collectionId];
   if (!(w > 0)) return 0;
-  const total = Object.values(entry).reduce((sum, v) => sum + (v > 0 ? v : 0), 0);
+  if (mass) {
+    // Lab (learnNorm): each collection's weights are read relative to how much it has learned in all,
+    // so a word shared by a big collection and a small one isn't simply the big one's.
+    let total = 0;
+    for (const [k, v] of Object.entries(entry)) if (v > 0) total += v / (mass.get(k) || 1);
+    const mine = w / (mass.get(collectionId) || 1);
+    return Math.min(MAX_LEARNED_WEIGHT, LAB.learnNormMag ? mine : w) * (mine / total);
+  }
+  const total = positiveTotal(entry);
   return Math.min(MAX_LEARNED_WEIGHT, w) * (w / total);
+}
+const positiveTotal = (entry) => Object.values(entry).reduce((sum, v) => sum + (v > 0 ? v : 0), 0);
+
+// --- lab switches for what is learned and how much (all off in the app) -----------------------------
+//   learnStoreCap      the most one word stores for one collection (default MAX_LEARNED_WEIGHT; Infinity
+//                      keeps counts, so how often a word went where survives a big library). Scoring
+//                      still caps a word's pull at MAX_LEARNED_WEIGHT.
+//   learnKindsCap      the same for kinds (learnedKinds).
+//   learnNorm          alpha: read a collection's weights relative to (its learned mass / the mean)^alpha.
+//   learnNormMag       with learnNorm, also scale the pull itself, not only the share.
+//   learnMoveOut       what a move takes from the collection it left, as a share of the lesson (0.5).
+//   learnMoveOutShare  and at least this share of what that collection had stored for the word.
+//   learnAutoWeight    what a save the app placed and you never corrected teaches (learnFromSaves; 0.5).
+//   learnCheckedWeight what a save you placed or checked teaches there (lab scorecard lessons only).
+//   learnMaxTerms      keep at most this many learned words (the least taught go first).
+//   learnUpgrade       learnFromSaves acts as a library that learned under the cap of 6 and then took
+//                      this build: learn capped, then recountSaturated (learnUpgradeSkip: no recount).
+const labLearning = () => LAB.learnStoreCap !== undefined || LAB.learnNorm !== undefined;
+const storeCap = () => (Number(LAB.learnStoreCap) > 0 ? Number(LAB.learnStoreCap) : MAX_LEARNED_WEIGHT);
+const kindsCap = () => (Number(LAB.learnKindsCap) > 0 ? Number(LAB.learnKindsCap) : MAX_LEARNED_WEIGHT);
+// Each collection's learned mass over the mean's, raised to alpha, once per prefs (learnNorm).
+const massCache = new WeakMap();
+function massOf(prefs) {
+  const alpha = Number(LAB.learnNorm);
+  const lk = prefs?.learnedKeywords;
+  if (!(alpha > 0) || !lk) return null;
+  const hit = massCache.get(lk);
+  if (hit && hit.alpha === alpha) return hit.mass;
+  const sums = new Map();
+  for (const e of Object.values(lk)) for (const [k, v] of Object.entries(e)) if (v > 0) sums.set(k, (sums.get(k) || 0) + v);
+  const mean = sums.size ? [...sums.values()].reduce((a, b) => a + b, 0) / sums.size : 1;
+  const mass = new Map([...sums].map(([k, v]) => [k, (v / mean) ** alpha]));
+  massCache.set(lk, { alpha, mass });
+  return mass;
+}
+// Keep at most LAB.learnMaxTerms learned words: drop the least taught (by all they hold), single words
+// before phrases kept, ties by the word itself so it's the same on every device.
+// A single lesson lets it run a tenth over, so the sort is paid once per many moves, not on each.
+function pruneTerms(next, slack = 1.1) {
+  const max = Number(LAB.learnMaxTerms);
+  if (!(max > 0)) return;
+  const lk = next.learnedKeywords;
+  const n = Object.keys(lk).length;
+  if (n <= max * slack) return;
+  const ranked = Object.entries(lk).map(([t, e]) => [t, positiveTotal(e)])
+    .sort((a, b) => a[1] - b[1] || (b[0].includes(' ') ? 1 : 0) - (a[0].includes(' ') ? 1 : 0) || (a[0] < b[0] ? -1 : 1));
+  const out = {};
+  const drop = new Set(ranked.slice(0, n - max).map(([t]) => t));
+  for (const [t, e] of Object.entries(lk)) if (!drop.has(t)) out[t] = e;
+  next.learnedKeywords = out;
 }
 
 // Your latest moves count for more than old habits. A save "like one you just moved" shares at least two
@@ -795,6 +869,7 @@ export function emptyPrefs() {
 export function learnFromCorrection(product, fromId, toId, prefs, options = {}) {
   const next = copyForLearning(prefs);
   if (toId) teach(next, product, fromId, toId, options);
+  pruneTerms(next);
   return next;
 }
 
@@ -810,11 +885,14 @@ function copyForLearning(prefs) {
 // One lesson, written into `next` (a copy learnFromCorrection or learnFromSaves made).
 function teach(next, product, fromId, toId, options) {
   const terms = salientTerms(product);
-  const inc = LESSON[options.confirm ? 'confirm' : options.strong ? 'strong' : 'light'];
+  const inc = options.weight ?? LESSON[options.confirm ? 'confirm' : options.strong ? 'strong' : 'light'];
   for (const term of terms) {
     const entry = { ...(next.learnedKeywords[term] || {}) };
-    entry[toId] = Math.min(MAX_LEARNED_WEIGHT, (entry[toId] || 0) + inc);
-    if (fromId && fromId !== toId && entry[fromId]) entry[fromId] = Math.max(0, entry[fromId] - 0.5 * inc);
+    entry[toId] = Math.min(storeCap(), (entry[toId] || 0) + inc);
+    if (fromId && fromId !== toId && entry[fromId]) {
+      const out = Math.max((LAB.learnMoveOut ?? 0.5) * inc, (Number(LAB.learnMoveOutShare) || 0) * entry[fromId]);
+      entry[fromId] = Math.max(0, entry[fromId] - out);
+    }
     for (const k of Object.keys(entry)) if (!entry[k]) delete entry[k];
     next.learnedKeywords[term] = entry;
   }
@@ -837,12 +915,52 @@ function teach(next, product, fromId, toId, options) {
 // Saves already sitting in collections, each a kept suggestion: how the sorter catches up on a
 // library filed before it learned this way. One copy for the lot, so a big library stays quick.
 export function learnFromSaves(saves, prefs) {
+  if (LAB.learnUpgrade) {
+    // Lab: a library that learned under today's cap of 6 and then took a new build with a higher
+    // learnStoreCap: learn as it did then, then recount the words it had filled to the cap.
+    const { learnUpgrade, learnStoreCap, ...rest } = LAB;
+    setSorterLab(rest);
+    let old;
+    try { old = learnFromSaves(saves, prefs); } finally { setSorterLab({ ...rest, learnUpgrade, learnStoreCap }); }
+    return LAB.learnUpgradeSkip ? old : recountSaturated(old, saves);
+  }
+  return teachSaves(saves, prefs);
+}
+function teachSaves(saves, prefs) {
   const next = copyForLearning(prefs);
   for (const s of saves || []) {
-    if (s?.collectionId && s.title) teach(next, s, null, s.collectionId, { confirm: true });
+    if (s?.collectionId && s.title) teach(next, s, null, s.collectionId, { confirm: true, weight: libraryLessonWeight(s) });
     if (s?.title && isSocialPost(s) && (LEARNED_KINDS.has(s.kind) || s.kind === 'link')) teachKind(next, s, null, s.kind, LESSON.confirm);
   }
+  pruneTerms(next, 1);
   return next;
+}
+// A library that learned while weights stopped at MAX_LEARNED_WEIGHT has lost how often its most used
+// words went where. Recount those (and only those: a weight under the cap holds every move since) from
+// the saves in its collections, as learnFromSaves teaches them, up to the new cap (LAB.learnStoreCap).
+// Nothing under the cap changes, so what moves took away stays taken away.
+export function recountSaturated(prefs, saves) {
+  const fresh = teachSaves((saves || []).filter((s) => s?.collectionId), emptyPrefs());
+  const next = copyForLearning(prefs);
+  for (const [term, entry] of Object.entries(next.learnedKeywords)) {
+    const count = fresh.learnedKeywords[term];
+    if (!count) continue;
+    let e = null;
+    for (const [id, w] of Object.entries(entry)) {
+      if (w >= MAX_LEARNED_WEIGHT && count[id] > w) (e ||= { ...entry })[id] = Math.min(storeCap(), count[id]);
+    }
+    if (e) next.learnedKeywords[term] = e;
+  }
+  return next;
+}
+
+// What one save already in a collection teaches (lab: learnAutoWeight, learnCheckedWeight). undefined: a
+// kept suggestion's LESSON.confirm, as the app teaches.
+function libraryLessonWeight(s) {
+  const checked = !!(s.checked || s.filingConfirmed || s.categorizationSource === 'manual');
+  if (checked && LAB.learnCheckedWeight !== undefined) return Number(LAB.learnCheckedWeight);
+  if (!checked && LAB.learnAutoWeight !== undefined) return Number(LAB.learnAutoWeight);
+  return undefined;
 }
 
 // --- what kind of thing a post is, as you file them -------------------------------------------
@@ -863,7 +981,7 @@ const kindShare = (entry, kind) => (entry[kind] > 0 ? entry[kind] / Object.value
 function teachKind(next, product, fromKind, toKind, inc) {
   for (const term of salientTerms(product)) {
     const entry = { ...(next.learnedKinds[term] || {}) };
-    entry[toKind] = Math.min(MAX_LEARNED_WEIGHT, (entry[toKind] || 0) + inc);
+    entry[toKind] = Math.min(kindsCap(), (entry[toKind] || 0) + inc);
     if (fromKind && fromKind !== toKind && entry[fromKind]) entry[fromKind] = Math.max(0, entry[fromKind] - 0.5 * inc);
     for (const k of Object.keys(entry)) if (!entry[k]) delete entry[k];
     next.learnedKinds[term] = entry;
