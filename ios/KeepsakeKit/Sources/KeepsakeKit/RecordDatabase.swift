@@ -246,6 +246,72 @@ public final class RecordDatabase: @unchecked Sendable {
         }
     }
 
+    // MARK: - Pictures stored once
+
+    /// A save whose cover picture is also its first gallery picture: the same picture written twice.
+    /// Pictures saved on the device are data: URLs of ~35 KB, so this doubled the library on disk and in
+    /// iCloud. The shared code now leaves the gallery copy out and notes where it goes back in `coverAt`
+    /// (storage.js packImages, undone on every read by unpackImages); this is the same step in SQL, for
+    /// saves written before that and for saves written from Swift (iCloud, Safari on the Mac).
+    ///
+    /// Only this database holds saves that way. Everything that leaves it is whole again: the shared code
+    /// unpacks what it reads, and sync reads through `localBody` (`wholePictures`), so iCloud, Safari and
+    /// devices on a build that doesn't know `coverAt` see the save they always did.
+    static let pictureStoredTwice = """
+        COALESCE(json_extract(body, '$.image'), '') != '' AND json_extract(body, '$.images[0]') = json_extract(body, '$.image')
+        """
+    static let picturesPackedKey = "keepsake_ios_pictures_packed"
+
+    /// A save as it is outside this database: the cover picture back in its gallery, no `coverAt`
+    /// (storage.js unpackImages, and the same rules).
+    static func wholePictures(_ obj: [String: Any]) -> [String: Any] {
+        guard let at = obj["coverAt"] as? Int else { return obj }
+        var out = obj
+        out["coverAt"] = nil
+        guard let image = obj["image"] as? String, !image.isEmpty else { return out }
+        var images = obj["images"] as? [Any] ?? []
+        if !images.contains(where: { $0 as? String == image }) { images.insert(image, at: max(0, min(at, images.count))) }
+        out["images"] = images
+        return out
+    }
+
+    static func wholePictures(_ body: String) throws -> String {
+        guard body.contains("\"coverAt\"") else { return body }
+        return try SyncJSON.text(wholePictures(try SyncJSON.object(body)))
+    }
+
+    /// Takes the second copy of the cover picture out of one save, if it has one. Not a change to the
+    /// save (it reads back the same), so nothing is marked for iCloud.
+    func packPictures(_ db: Database, key: String) throws {
+        try db.execute(sql: """
+            UPDATE item SET body = json_set(json_remove(body, '$.images[0]'), '$.coverAt', 0)
+            WHERE key = ? AND \(Self.pictureStoredTwice)
+            """, arguments: [key])
+    }
+
+    /// Once per device: takes the second copy of the cover picture out of every save that has one, a few
+    /// hundred saves at a time so nothing else waits long, then hands the freed space back to the phone.
+    /// Returns how many saves it changed. Stopped part-way, it carries on at the next launch.
+    @discardableResult
+    public func packStoredPictures(chunk: Int = 200) throws -> Int {
+        guard try settings([Self.picturesPackedKey]).isEmpty else { return 0 }
+        let keys = try pool.read { db in try String.fetchAll(db, sql: "SELECT key FROM item WHERE \(Self.pictureStoredTwice)") }
+        var at = 0
+        while at < keys.count {
+            let slice = keys[at..<min(at + max(1, chunk), keys.count)]
+            try pool.write { db in for key in slice { try packPictures(db, key: key) } }
+            at += slice.count
+        }
+        try setSettings([Self.picturesPackedKey: true])
+        // The file keeps its size until it is rebuilt. Skipped (for good) if another reader is in the way:
+        // the freed pages are then reused by new saves instead.
+        if !keys.isEmpty {
+            try? pool.vacuum()
+            _ = try? pool.writeWithoutTransaction { db in try db.checkpoint(.truncate) }
+        }
+        return keys.count
+    }
+
     public func remove(_ store: String, keys: [String]) throws {
         let s = try spec(store)
         try pool.write { db in
@@ -293,7 +359,11 @@ public final class RecordDatabase: @unchecked Sendable {
         let cols = (["key"] + names + ["body"]).map { "\"\($0)\"" }.joined(separator: ", ")
         let marks = Array(repeating: "?", count: names.count + 2).joined(separator: ", ")
         try db.execute(sql: "INSERT OR REPLACE INTO \"\(s.table)\" (\(cols)) VALUES (\(marks))", arguments: StatementArguments(args))
-        if store == "items" { try db.execute(sql: "UPDATE item SET fact = ? WHERE key = ?", arguments: [fact, key]) }
+        if store == "items" {
+            try db.execute(sql: "UPDATE item SET fact = ? WHERE key = ?", arguments: [fact, key])
+            // Written from Swift (iCloud, Safari on the Mac) with the cover picture twice: kept once.
+            try packPictures(db, key: key)
+        }
         if track { try Self.markPending(db, store: store, key: key) } else { try noteOutbound(db, store: store, key: key) }
     }
 
@@ -315,7 +385,14 @@ public final class RecordDatabase: @unchecked Sendable {
 
     public func settings(_ keys: [String]?) throws -> [String: Any] {
         var out: [String: Any] = [:]
-        let rows = try pool.read { db in try Row.fetchAll(db, sql: "SELECT key, value FROM setting") }
+        // Only the rows asked for: the table also holds long lists (which saves were read, filled in or
+        // looked up), and every read of one setting used to fetch and decode all of them.
+        let rows = try pool.read { db -> [Row] in
+            guard let keys else { return try Row.fetchAll(db, sql: "SELECT key, value FROM setting") }
+            guard !keys.isEmpty else { return [] }
+            let marks = Array(repeating: "?", count: keys.count).joined(separator: ", ")
+            return try Row.fetchAll(db, sql: "SELECT key, value FROM setting WHERE key IN (\(marks))", arguments: StatementArguments(keys))
+        }
         for row in rows {
             let k: String = row["key"]
             if let keys, !keys.contains(k) { continue }

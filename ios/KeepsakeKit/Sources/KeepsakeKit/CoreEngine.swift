@@ -94,8 +94,9 @@ public final class KeepsakeCore: @unchecked Sendable {
             let finish: @Sendable (Int, String, String?) -> Void = { status, text, error in
                 self.queue.async { callback.value.call(withArguments: [status, text, error ?? NSNull()]) }
             }
-            let settings = ((try? db.settings(["keepsake_settings"]))?["keepsake_settings"] as? [String: Any]) ?? [:]
-            let secrets = ((try? db.settings([RecordDatabase.secretsKey]))?[RecordDatabase.secretsKey] as? [String: Any]) ?? [:]
+            let stored = (try? db.settings(["keepsake_settings", RecordDatabase.secretsKey])) ?? [:]
+            let settings = (stored["keepsake_settings"] as? [String: Any]) ?? [:]
+            let secrets = (stored[RecordDatabase.secretsKey] as? [String: Any]) ?? [:]
             let allowed = NetworkPolicy.allowedHosts(settings: settings, hasAIKey: !((secrets["aiApiKey"] as? String) ?? "").isEmpty)
             guard let url = URL(string: urlString), url.scheme == "https", let host = url.host(), allowed.contains(host) else {
                 finish(0, "", "Internet Binder isn't allowed to contact \(URL(string: urlString)?.host() ?? "that address"). Turn it on in Settings first.")
@@ -119,8 +120,9 @@ public final class KeepsakeCore: @unchecked Sendable {
 
     /// Optional AI is on and a key is set: the only time the two readers below may go out.
     private func aiOn() -> Bool {
-        let settings = ((try? database.settings(["keepsake_settings"]))?["keepsake_settings"] as? [String: Any]) ?? [:]
-        let secrets = ((try? database.settings([RecordDatabase.secretsKey]))?[RecordDatabase.secretsKey] as? [String: Any]) ?? [:]
+        let stored = (try? database.settings(["keepsake_settings", RecordDatabase.secretsKey])) ?? [:]
+        let settings = (stored["keepsake_settings"] as? [String: Any]) ?? [:]
+        let secrets = (stored[RecordDatabase.secretsKey] as? [String: Any]) ?? [:]
         return (settings["ai"] as? [String: Any])?["on"] as? Bool == true && !((secrets["aiApiKey"] as? String) ?? "").isEmpty
     }
 

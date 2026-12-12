@@ -67,12 +67,17 @@ export function editDistance(a, b, max = 2) {
 
 // When nothing matches: the same query with each unknown word swapped for the closest word in the
 // library (one edit for short words, two from 7 letters), or null when there's nothing close.
-export function correctQuery(query, allFields) {
+// The words of a save's text that a typo can be corrected to.
+const vocabOf = (fields) => [...new Set(Object.values(fields).flatMap(words).filter((w) => w.length >= 3))];
+
+// `wordLists` (optional): vocabOf for each of allFields, when the caller kept them from an earlier search.
+export function correctQuery(query, allFields, wordLists = null) {
   const vocab = new Set();
-  for (const f of allFields) for (const v of Object.values(f)) for (const w of words(v)) if (w.length >= 3) vocab.add(w);
+  for (const list of wordLists || allFields.map(vocabOf)) for (const w of list) vocab.add(w);
   let changed = false;
   const out = words(query).map((t) => {
-    if (vocab.has(t) || [...vocab].some((w) => w.startsWith(t))) return t;
+    if (vocab.has(t)) return t;
+    for (const w of vocab) if (w.startsWith(t)) return t;
     const max = t.length >= 7 ? 2 : 1;
     if (t.length < 4) return t;
     let best = null;
@@ -95,13 +100,25 @@ export function correctQuery(query, allFields) {
 
 // Rank a list: [{ item, score }] best first (newest first among equals). `nameOf(item)` gives the
 // collection name. Returns { results, query } where query is the one used (corrected or not).
-export function searchItems(items, query, nameOf = () => '') {
-  const fields = items.map((i) => searchFields(i, nameOf(i)));
+// `cache` (a WeakMap the caller keeps) remembers each save's text between searches, so a keystroke
+// doesn't prepare the whole library again. Only for callers whose save objects are replaced, never
+// edited in place, when a save changes (the iOS list); a save filed under another name is prepared again.
+export function searchItems(items, query, nameOf = () => '', cache = null) {
+  const entryFor = (i) => {
+    const name = nameOf(i);
+    const hit = cache && cache.get(i);
+    if (hit && hit.name === name) return hit;
+    const entry = { name, fields: searchFields(i, name), words: null };
+    if (cache) cache.set(i, entry);
+    return entry;
+  };
+  const entries = items.map(entryFor);
+  const fields = entries.map((e) => e.fields);
   const run = (q) => items.map((item, n) => ({ item, score: scoreFields(fields[n], q) })).filter((r) => r.score > 0)
     .sort((a, b) => b.score - a.score || (a.item.createdAt < b.item.createdAt ? 1 : -1));
   let results = run(query);
   if (results.length) return { results, query, corrected: false };
-  const fixed = correctQuery(query, fields);
+  const fixed = correctQuery(query, fields, entries.map((e) => (e.words ||= vocabOf(e.fields))));
   if (fixed) {
     results = run(fixed);
     if (results.length) return { results, query: fixed, corrected: true };

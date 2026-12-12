@@ -91,6 +91,17 @@ export function guessTopics({ title = '', channel = '', description = '', hashta
   return scored.slice(0, KEEP).map((t) => t.name);
 }
 
+// Whether guessTopics would name any of `names` for this text. The same answer, found by scoring
+// those topics first: a save that scores for none of them is settled without trying the other thirty.
+// (The Wish List asks "is this post about AI or code?" of every post in a collection, each time it opens.)
+export function hasTopic(fields, names) {
+  const { title = '', channel = '', description = '', hashtags = [] } = fields || {};
+  const tags = (Array.isArray(hashtags) ? hashtags : []).map((h) => String(h).replace(/^#/, '').replace(/([a-z])([A-Z])/g, '$1 $2')).join(' ');
+  const desc = `${String(description).slice(0, 2000)} ${tags}`;
+  const any = MATCHERS.some((m) => names.includes(m.name) && hits(m, title) * 3 + hits(m, channel) * 2 + Math.min(hits(m, desc), 3) >= NEEDED);
+  return any && guessTopics(fields).some((t) => names.includes(t));
+}
+
 // Tags as a person types them: trimmed, de-duplicated (any case), short, at most MAX_TOPICS.
 export function cleanTopics(list) {
   const out = [];

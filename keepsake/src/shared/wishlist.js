@@ -11,7 +11,7 @@
 // size or colour, and leaves out shipping, tax, coupons and member prices.
 
 import { formatPrice, hostnameOf } from './util.js';
-import { kindOf } from './kinds.js';
+import { kindOf, kindInfo, isPostSave } from './kinds.js';
 import { isSocialHost } from './categorizer.js';
 import { isShopping, productFromHtml, regionNow } from './understand.js';
 import { findDealsWithAI, supportsWebLookup, usableKey, lookupCost, siteOfHost, DEAL_FLOOR } from '../ai/provider.js';
@@ -308,6 +308,42 @@ export async function setWishName(store, id, name) {
   const next = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 200);
   if (next === (item.wishName || '')) return;
   await store.updateItem(id, { wishName: next === (item.title || '').trim() ? '' : next, deals: null, dealSkip: [] }, { by: 'deals' });
+}
+
+// A post that was made a product by a guess and that you then took off the Wish List: nothing on it says
+// where to buy it or what it costs, and the kind and the product details are not yours. Older versions
+// called every post in a collection shopping and wrote a product card for it whatever it showed.
+const NOT_A_PRODUCT = /\bnot (?:a|an) (?:\w+ )?(?:product|item)\b/i;
+export function wishStampToUndo(item) {
+  if (!item || item.deletedAt || !item.wishHidden || item.purchased || kindOf(item) !== 'product' || !isPostSave(item)) return false;
+  const mine = new Set(item.userFields || []);
+  const d = item.details || {};
+  if (mine.has('kind') || mine.has('price') || d.source === 'you' || d.source === 'page') return false;
+  if (d.shopUrl || (item.price !== null && item.price !== undefined) || item.wishName) return false;
+  // A read that named a brand or model found a real thing, unless its own words say it isn't a product.
+  return !(d.brand || d.model) || NOT_A_PRODUCT.test(`${item.title || ''} ${d.category || ''} ${d.summary || ''}`);
+}
+
+// Makes those saves plain posts again, once. They stay in their collections and stay off the Wish List;
+// each change is in the change log, where Undo puts the product card back. Returns how many changed.
+// `listed`: the library's saves if the caller already holds them (iOS reads them without their pictures).
+export async function undoWishStamps(store, listed = null) {
+  const items = (listed || (await store.getItems())).filter(wishStampToUndo);
+  let done = 0;
+  const at = new Date().toISOString();
+  for (const item of items) {
+    const patch = { kind: 'link', details: {} };
+    // A title the product read wrote to say it isn't one ("Not a product: quote graphic") goes back too.
+    if (NOT_A_PRODUCT.test(item.title || '') && item.originalTitle && !(item.userFields || []).includes('title')) patch.title = item.originalTitle;
+    const before = Object.fromEntries(Object.keys(patch).map((f) => [f, item[f] === undefined ? null : item[f]]));
+    const changes = [{ field: 'kind', from: kindInfo('product').label, to: kindInfo('link').label }, { field: 'product details', from: 'AI summary', to: '—' }];
+    if (patch.title) changes.push({ field: 'title', from: item.title, to: patch.title });
+    // Logged first: a run cut short never leaves a changed save without its Undo.
+    await store.appendAiLog([{ id: `wish-stamp-${item.id}`, runId: 'wish-stamps', at, itemId: item.id, itemTitle: patch.title || item.title, changes, before, after: patch, reason: 'You took it off the Wish List, and nothing on it says it is something to buy.', undone: false }]);
+    await store.updateItem(item.id, patch, { by: 'ai' });
+    done += 1;
+  }
+  return done;
 }
 
 // Take saves off the Wish List, or put them back. Their deals stay.

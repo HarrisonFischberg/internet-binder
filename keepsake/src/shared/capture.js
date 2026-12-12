@@ -11,7 +11,7 @@ import { isXPost, parseXPost, xPostRecord, xPostUrl } from './xPost.js';
 import { parseLink, mergeLinkRead } from './linkReader.js';
 import { screenshotFacts } from './screenshot.js';
 import { isKind, kindInfo, hasOwnView, detailsForKind, sanitizeDetails, placeFromText, genericTitle, kindFromSchemaTypes, recipeFromSchema, recipeFromText, workoutFromText, looksLikeWorkout, isWorkoutPost, isRecipePost, recipeOrWorkout, placeFromSchema, placeFromMapsUrl, placeFromProfile, placeFromHome, videoPlatform, videoFromCapture, articleFromCapture, isYouTube, titleSite, mediaFromSchema, bookFromSchema } from './kinds.js';
-import { guessTopics } from './topics.js';
+import { guessTopics, hasTopic } from './topics.js';
 import { aiAvailable, usableKey } from '../ai/provider.js';
 
 // Lifestyle kinds whose details are filled in after the save (AI or Lookups, when turned on).
@@ -144,7 +144,7 @@ export function placeOf(product) {
 
 // A post about AI or code, with nothing about eating, staying or visiting.
 const VISIT_WORDS = /\b(?:restaurants?|caf[eé]s?|bars?|bakery|hotel|museum|park|beach|trail|hike|visit|menu|brunch|dinner|eat|drinks?|stay|open (?:daily|until)|hours)\b/i;
-const offTopicForPlace = (text) => guessTopics({ description: text }).some((t) => t === 'AI' || t === 'Programming') && !VISIT_WORDS.test(text);
+const offTopicForPlace = (text) => hasTopic({ description: text }, ['AI', 'Programming']) && !VISIT_WORDS.test(text);
 
 // What a capture is: what the page says about itself first (structured data), then what we can tell.
 export function kindOfCapture(product) {

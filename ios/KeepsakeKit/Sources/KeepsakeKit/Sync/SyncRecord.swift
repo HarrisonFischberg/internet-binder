@@ -70,6 +70,9 @@ public struct SyncRecord: Equatable, Sendable {
         var pictures: [String] = []
         func take(_ v: Any) -> Any {
             guard let s = v as? String, s.hasPrefix("data:") else { return v }
+            // The cover is usually the first gallery picture too: sent once, both markers point at it
+            // (`stored()` on every build fills markers by number, so older ones read it the same).
+            if let at = pictures.firstIndex(of: s) { return Self.markerPrefix + String(at) }
             pictures.append(s)
             return Self.markerPrefix + String(pictures.count - 1)
         }
