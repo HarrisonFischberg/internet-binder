@@ -320,7 +320,9 @@ public final class Library: @unchecked Sendable {
         public let destination: String?
         public let needsReview: Bool
         /// The collections the sorter ranked for it, likeliest first (categorizer.js `alternatives`):
-        /// only ones that exist. Empty when it found nothing to sort by.
+        /// only ones that exist and that it found evidence for (not the ones it padded from what you file
+        /// most, `prior`: `picks` pads with your real counts and recent collections). Empty when it found
+        /// nothing to sort by.
         public var likely: [String] = []
     }
 
@@ -366,7 +368,7 @@ public final class Library: @unchecked Sendable {
         let classification = r["classification"] as? [String: Any]
         let item = (r["item"] as? [String: Any])?["id"].flatMap { $0 as? String }.flatMap { try? self.save($0) } ?? decoded(r["item"])
         let likely = (classification?["alternatives"] as? [[String: Any]] ?? [])
-            .filter { $0["isNew"] as? Bool != true }.compactMap { $0["collectionId"] as? String }
+            .filter { $0["isNew"] as? Bool != true && $0["prior"] as? Bool != true }.compactMap { $0["collectionId"] as? String }
         return CaptureResult(save: item, duplicateOf: nil, destination: classification?["collectionName"] as? String,
                              needsReview: item?.needsReview ?? false, likely: likely)
     }
