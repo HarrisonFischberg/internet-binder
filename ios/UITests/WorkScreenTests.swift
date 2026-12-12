@@ -40,6 +40,47 @@ final class WorkScreenTests: XCTestCase {
         XCTAssertTrue(app.buttons["workDone"].waitForNonExistence(timeout: 3), "Done closes the screen")
     }
 
+    /// The toolbar "Fix with AI" on a page (here Lifestyle) opens the progress screen for a run of more than
+    /// one save, the same one Home's "Fix everything" opens. Apple Intelligence is faked as ready.
+    func testFixWithAIFromLifestyleOpensTheProgressScreen() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment["KEEPSAKE_DB"] = "work-\(UUID().uuidString)"
+        app.launchArguments += ["-importOnLaunch", demo, "-ksTheme", "nocturne", "-ksMode", "dark", "-ks.appleAIStatus", "ready", "-ks.freshAppleNote", "YES", "-fixHold", "1"]
+        app.launch()
+        if app.buttons["Dismiss"].waitForExistence(timeout: 10) { app.buttons["Dismiss"].tap() }
+        let lifestyle = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Lifestyle'")).firstMatch
+        XCTAssertTrue(lifestyle.waitForExistence(timeout: 15))
+        for _ in 0..<5 where !lifestyle.isHittable { app.swipeUp() }
+        lifestyle.tap()
+        let fix = app.buttons["Fix with AI"]
+        XCTAssertTrue(fix.waitForExistence(timeout: 5), "the toolbar shows Fix with AI")
+        try shoot("lifestyle-0-page")
+        fix.tap()
+        let confirm = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Fix '")).matching(NSPredicate(format: "NOT label BEGINSWITH 'Fix with AI'")).firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), "it asks first")
+        confirm.tap()
+        let background = app.buttons["workInBackground"], done = app.buttons["workDone"]
+        XCTAssertTrue(background.waitForExistence(timeout: 10) || done.exists, "the progress screen opens, not just the bar")
+        guard background.exists else { return }
+        sleep(1)
+        try shoot("lifestyle-1-running")
+        background.tap()
+        let bar = app.buttons["aiRunBar"]
+        if bar.waitForExistence(timeout: 5) {
+            try shoot("lifestyle-2-bar")
+            bar.tap()
+            XCTAssertTrue(app.buttons["workInBackground"].waitForExistence(timeout: 5), "tapping the bar opens the screen again")
+        }
+        // Stop is on the screen again: a stopped run ends on Done (a run that finished first does too).
+        if app.buttons["workStop"].waitForExistence(timeout: 3) { app.buttons["workStop"].tap() }
+        XCTAssertTrue(done.waitForExistence(timeout: 20), "ends on Done")
+        XCTAssertFalse(app.staticTexts["Last ones"].exists, "saves the provider failed on get no ticks")
+        sleep(1)
+        try shoot("lifestyle-3-ending")
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 3))
+    }
+
     func testICloudCopyScreen() throws {
         let app = launch("sync")
         XCTAssertTrue(app.buttons["workInBackground"].waitForExistence(timeout: 15))

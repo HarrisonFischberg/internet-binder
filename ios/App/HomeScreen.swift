@@ -99,7 +99,7 @@ struct HomeScreen: View {
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $settings) { SettingsScreen() }
         .confirmationDialog("Fix all \(model.saves.count) saves with AI?", isPresented: $fixingAll, titleVisibility: .visible) {
-            Button("Fix everything") { Task { await model.fixWithAI(model.saves, screen: true) } }
+            Button("Fix everything") { Task { await model.fixWithAI(model.saves) } }
         } message: {
             Text("\(model.aiReadsAgain) Every change can be undone. Fix one collection or Lifestyle view from its own page.")
         }
