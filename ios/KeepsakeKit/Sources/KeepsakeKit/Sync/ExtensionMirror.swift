@@ -35,7 +35,7 @@ public enum ExtensionMirror {
                 try db.setSettings([RecordDatabase.settingsKey: settings])
             } else if var body {
                 let theirs = try SyncJSON.text(body)
-                if unseen.contains("\(store)\u{0}\(key)"), let mine = try db.get(store, key) {
+                if unseen.contains("\(store)\u{0}\(key)"), let mine = try db.pool.read({ d in try db.localBody(d, id) }) {
                     let base = try db.pool.read { d in try String.fetchOne(d, sql: "SELECT body FROM sync_ext_base WHERE store = ? AND key = ?", arguments: [store, key]) }
                     body = SyncMerge.merge(id, base: try base.map { try SyncJSON.object($0) }, local: body, remote: try SyncJSON.object(mine))
                 }

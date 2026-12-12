@@ -1,14 +1,11 @@
 // A save's cover picture is usually its first gallery picture too, and a picture kept in the save is a
-// data: URL of ~35 KB. The iPhone app stores it once (storage.js packImages, ios-bridge.js) and sends it
-// to iCloud once (syncBridge.js for Safari on the Mac); every read gives the save back whole.
+// data: URL of ~35 KB. The iPhone app stores it once (storage.js packImages, ios-bridge.js); every read
+// gives the save back whole, and what goes to iCloud or Safari is the whole save, as before.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import 'fake-indexeddb/auto';
 import { open } from '../tools/perf/native.mjs';
-import { idbBackend } from '../keepsake/src/shared/db.js';
-import { createSyncBridge } from '../keepsake/src/shared/syncBridge.js';
 import { packImages, unpackImages } from '../keepsake/src/shared/storage.js';
 
 const PIC = 'data:image/jpeg;base64,' + 'A'.repeat(4000);
@@ -83,31 +80,4 @@ test('a save stored the old way (picture twice) reads the same and is packed whe
   await env.call('store.updateItem', [saved.id, { note: 'for the hall' }]);
   assert.deepEqual(raw(env, saved.id).images, []);
   assert.equal(raw(env, saved.id).coverAt, 0);
-});
-
-test('Safari on the Mac sends a save with its picture once and takes one back whole', async () => {
-  const db = idbBackend(indexedDB, `packed-${process.pid}`, { journal: true });
-  const local = new Map();
-  const got = [];
-  const outbound = [];
-  const send = async (msg) => {
-    if (msg.type === 'push') { got.push(...msg.changes); return { ok: true, acked: msg.changes.map(({ store, key, rev }) => ({ store, key, rev })) }; }
-    if (msg.type === 'sync') return { ok: true, status: 'upToDate' };
-    if (msg.type === 'pull') return { ok: true, changes: outbound.filter((c) => c.seq > msg.cursor), cursor: outbound.length ? outbound.at(-1).seq : msg.cursor, more: false };
-    return { ok: true };
-  };
-  const store = { getSettings: async () => ({}), updateSettings: async () => {} };
-  const bridge = createSyncBridge({ db, store, local: { get: async (k) => local.get(k), set: async (o) => { for (const [k, v] of Object.entries(o)) local.set(k, v); } }, send });
-  await db.put('items', [{ id: 'a', title: 'Lamp', image: PIC, images: [PIC, OTHER] }]);
-  await bridge.setOn(true);
-  const sent = got.find((c) => c.key === 'a').body;
-  assert.deepEqual([sent.coverAt, sent.images], [0, [OTHER]]);
-  assert.deepEqual((await db.get('items', 'a')).images, [PIC, OTHER], 'kept whole in Safari');
-
-  outbound.push({ seq: 1, store: 'items', key: 'b', body: { id: 'b', title: 'From the iPhone', image: PIC, images: [], coverAt: 0 } },
-    { seq: 2, store: 'items', key: 'c', body: { id: 'c', title: 'From an older iPhone', image: PIC, images: [PIC] } });
-  await bridge.run();
-  assert.deepEqual(await db.get('items', 'b'), { id: 'b', title: 'From the iPhone', image: PIC, images: [PIC] });
-  assert.deepEqual(await db.get('items', 'c'), { id: 'c', title: 'From an older iPhone', image: PIC, images: [PIC] });
-  assert.deepEqual(await db.syncPending(), []);
 });

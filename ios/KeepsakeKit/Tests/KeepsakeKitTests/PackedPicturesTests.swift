@@ -16,14 +16,26 @@ struct PackedPicturesTests {
         (try db.get("items", id) ?? "").components(separatedBy: pic).count - 1
     }
 
+    /// Rows as a build from before left them, written past `upsert` (which now packs).
+    func writeOldWay(_ db: RecordDatabase, _ obj: [String: Any]) throws {
+        try db.pool.write { d in
+            try d.execute(sql: "UPDATE item SET body = ? WHERE key = ?", arguments: [try SyncJSON.text(obj), obj["id"] as? String])
+        }
+    }
+
     @Test func savesWrittenBeforeKeepTheirCoverOnce() throws {
         let phone = try Device()
         let cloud = FakeCloud()
-        try phone.put(["id": "a", "title": "Lamp", "image": pic, "images": [pic, other]])
-        try phone.put(["id": "b", "title": "Cover is the second picture", "image": pic, "images": [other, pic]])
-        try phone.put(["id": "c", "title": "No picture"])
-        try phone.put(["id": "d", "title": "Only a cover", "image": pic])
+        let rows: [[String: Any]] = [
+            ["id": "a", "title": "Lamp", "image": pic, "images": [pic, other]],
+            ["id": "b", "title": "Cover is the second picture", "image": pic, "images": [other, pic]],
+            ["id": "c", "title": "No picture"],
+            ["id": "d", "title": "Only a cover", "image": pic],
+        ]
+        for row in rows { try phone.put(row) }
         try syncAll(cloud, phone)
+        for row in rows { try writeOldWay(phone.db, row) }
+        #expect(try copies(phone.db, "a") == 2)
         let sent = cloud.log.count
 
         #expect(try phone.db.packStoredPictures(chunk: 1) == 1)
@@ -38,6 +50,8 @@ struct PackedPicturesTests {
         #expect((try phone.item("b"))?["coverAt"] == nil)
         #expect((try phone.item("c"))?["coverAt"] == nil)
         #expect((try phone.item("d"))?["coverAt"] == nil)
+        // Every one still reads as it was written.
+        for row in rows { #expect(SyncJSON.same(try whole(phone, row["id"] as! String), row)) }
 
         // Not a change to any save: nothing goes to iCloud for it.
         #expect(try phone.db.pendingChanges().isEmpty)
@@ -45,66 +59,79 @@ struct PackedPicturesTests {
         #expect(cloud.log.count == sent)
 
         // Once per device.
-        try phone.put(["id": "e", "image": pic, "images": [pic]])
+        try writeOldWay(phone.db, rows[0])
         #expect(try phone.db.packStoredPictures() == 0)
-        #expect(try copies(phone.db, "e") == 2)
+        #expect(try copies(phone.db, "a") == 2)
     }
 
-    @Test func aDeviceThatStillWritesThePictureTwiceSyncsWithOneThatDoesNot() throws {
+    /// What iCloud holds is the save as every build knows it (cover in the gallery, no coverAt), so a
+    /// device on an older build reads and edits it as before. Only the picture bytes are sent once.
+    @Test func iCloudKeepsTheSaveWholeAndThePictureOnce() throws {
         let cloud = FakeCloud()
-        let phone = try Device()   // this build
-        let older = try Device()   // a build from before: writes both copies, doesn't know coverAt
-        try older.put(["id": "s", "title": "Lamp", "image": pic, "images": [pic, other], "updatedAt": "2026-12-01T10:00:00.000Z"])
-        try syncAll(cloud, older, phone)
-
-        // It arrives with the picture twice and is kept once; that is not something to send back.
+        let phone = try Device()
+        let other = try Device()
+        let id = try #require(SyncID(store: "items", key: "s"))
+        let lamp: [String: Any] = ["id": "s", "title": "Lamp", "image": pic, "images": [pic, self.other], "updatedAt": "2026-12-01T10:00:00.000Z"]
+        try phone.put(lamp)
         #expect(try copies(phone.db, "s") == 1)
-        #expect((try phone.item("s"))?["images"] as? [String] == [other])
-        #expect((try phone.item("s"))?["coverAt"] as? Int == 0)
-        #expect(try phone.db.pendingChanges().isEmpty)
+        try syncAll(cloud, phone, other)
+
+        let sent = try #require(cloud.records[id]).record
+        #expect(sent.pictures == [pic])
+        #expect(!sent.body.contains("coverAt"))
+        #expect(SyncJSON.same(try SyncJSON.object(try sent.stored()), lamp))
+        // A build from before sent each copy with its own marker: read the same.
+        let before = SyncRecord(id: id, body: #"{"id":"s","image":"ks-picture:0","images":["ks-picture:1","https://shop.example/side.jpg"],"title":"Lamp","updatedAt":"2026-12-01T10:00:00.000Z"}"#, pictures: [pic, pic])
+        #expect(SyncJSON.same(try SyncJSON.object(try before.stored()), lamp))
+
+        // The other device has it, once on disk, and has nothing to send back.
+        #expect(try copies(other.db, "s") == 1)
+        #expect(try other.db.pendingChanges().isEmpty)
         #expect(cloud.log.count == 1)
 
-        // Edited on this build: the older device gets the edit and still has the cover.
-        var s = try #require(try phone.item("s"))
-        s["title"] = "Lamp, linen shade"
-        s["updatedAt"] = "2026-12-02T10:00:00.000Z"
-        try phone.put(s)
-        try syncAll(cloud, older, phone)
-        #expect((try older.item("s"))?["title"] as? String == "Lamp, linen shade")
-        #expect((try older.item("s"))?["image"] as? String == pic)
-
-        // Edited on the older one, which puts the cover back in the gallery and carries coverAt along.
-        var o = try #require(try older.item("s"))
-        o["images"] = [pic, other]
-        o["note"] = "For the hall"
-        o["updatedAt"] = "2026-12-03T10:00:00.000Z"
-        try older.put(o)
-        try syncAll(cloud, older, phone)
-        #expect((try phone.item("s"))?["note"] as? String == "For the hall")
-        #expect((try phone.item("s"))?["image"] as? String == pic)
-        #expect((try phone.item("s"))?["images"] as? [String] == [other])
+        // A record written the old way arrives: kept once, and that is not a change to send.
+        try phone.db.applyRemote(before, system: FakeCloud.tagData(99))
         #expect(try copies(phone.db, "s") == 1)
         #expect(try phone.db.pendingChanges().isEmpty)
 
-        // Both edit before either syncs: each keeps the other's change and the picture.
-        s = try #require(try phone.item("s"))
+        // The other device changes the cover while this one, with the save packed, edits the title:
+        // the old cover stays in the gallery, as it did before pictures were packed.
+        let newCover = "data:image/jpeg;base64," + String(repeating: "B", count: 4000)
+        var o = try #require(try whole(other, "s"))
+        o["image"] = newCover
+        o["images"] = [newCover, pic, self.other]
+        o["updatedAt"] = "2026-12-02T10:00:00.000Z"
+        try other.put(o)
+        var s = try #require(try whole(phone, "s"))
         s["title"] = "Brass lamp"
-        s["updatedAt"] = "2026-12-04T10:00:00.000Z"
+        s["updatedAt"] = "2026-12-02T11:00:00.000Z"
         try phone.put(s)
-        o = try #require(try older.item("s"))
-        o["note"] = "For the study"
-        o["updatedAt"] = "2026-12-04T11:00:00.000Z"
-        try older.put(o)
-        try syncAll(cloud, older, phone)
-        for device in [phone, older] {
-            let item = try #require(try device.item("s"))
+        try syncAll(cloud, other, phone)
+        for device in [phone, other] {
+            let item = try #require(try whole(device, "s"))
             #expect(item["title"] as? String == "Brass lamp")
-            #expect(item["note"] as? String == "For the study")
-            #expect(item["image"] as? String == pic)
+            #expect(item["image"] as? String == newCover)
+            #expect(item["images"] as? [String] == [newCover, pic, self.other])
+            #expect(try device.db.pendingChanges().isEmpty)
         }
-        #expect(try copies(phone.db, "s") == 1)
-        #expect(try phone.db.pendingChanges().isEmpty)
-        #expect(try older.db.pendingChanges().isEmpty)
+        let last = try #require(cloud.records[id]).record
+        #expect(!last.body.contains("coverAt"))
+        #expect(last.pictures.count == 2)
+    }
+
+    /// The save as sync and the shared code read it.
+    func whole(_ device: Device, _ id: String) throws -> [String: Any]? {
+        try device.item(id).map { RecordDatabase.wholePictures($0) }
+    }
+
+    @Test func aPackedSaveReadsWholeWhateverAnotherBuildLeftInIt() {
+        func whole(_ obj: [String: Any]) -> NSDictionary { RecordDatabase.wholePictures(obj) as NSDictionary }
+        #expect(whole(["id": "a", "image": pic, "images": [other], "coverAt": 0]) == ["id": "a", "image": pic, "images": [pic, other]] as NSDictionary)
+        #expect(whole(["id": "a", "image": pic, "images": [other], "coverAt": 1]) == ["id": "a", "image": pic, "images": [other, pic]] as NSDictionary)
+        #expect(whole(["id": "a", "image": pic, "images": [pic, other], "coverAt": 0]) == ["id": "a", "image": pic, "images": [pic, other]] as NSDictionary)
+        #expect(whole(["id": "a", "image": pic, "coverAt": 7]) == ["id": "a", "image": pic, "images": [pic]] as NSDictionary)
+        #expect(whole(["id": "a", "image": "", "images": [other], "coverAt": 0]) == ["id": "a", "image": "", "images": [other]] as NSDictionary)
+        #expect(whole(["id": "a", "image": pic, "images": [pic]]) == ["id": "a", "image": pic, "images": [pic]] as NSDictionary)
     }
 
     /// Through the app's own engine (JavaScriptCore): a new save is written once, read back whole, and a
@@ -118,8 +145,10 @@ struct PackedPicturesTests {
         // A library from before: the picture twice.
         do {
             let db = try RecordDatabase(path: path, secrets: MemorySecrets())
-            try db.put("items", bodies: [try SyncJSON.text(["id": "old", "title": "Chair", "url": "https://shop.example/chair", "kind": "product",
-                                                             "image": pic, "images": [pic], "createdAt": "2026-11-01T10:00:00.000Z", "updatedAt": "2026-11-01T10:00:00.000Z"])])
+            let old: [String: Any] = ["id": "old", "title": "Chair", "url": "https://shop.example/chair", "kind": "product",
+                                      "image": pic, "images": [pic], "createdAt": "2026-11-01T10:00:00.000Z", "updatedAt": "2026-11-01T10:00:00.000Z"]
+            try db.put("items", bodies: [try SyncJSON.text(old)])
+            try writeOldWay(db, old)
             #expect(try copies(db, "old") == 2)
         }
 
