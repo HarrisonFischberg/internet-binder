@@ -621,6 +621,17 @@ export function classify(product, context = {}) {
     });
   }
 
+  // 4. (lab) Past saves most like this one, and where you put them (exemplarVote).
+  const knn = LAB.exemplars && Array.isArray(prefs.exemplars) && prefs.exemplars.length ? exemplarVote(product, prefs.exemplars, candidates) : null;
+  if (knn && LAB.exBoost) {
+    candidates.forEach((cand, i) => {
+      const v = cand.id ? knn.vote.get(cand.id) || 0 : 0;
+      if (!(v > 0)) return;
+      scores[i] += LAB.exBoost * (LAB.exBoostShare ? knn.share.get(cand.id) * knn.topSim : v);
+      if (LAB.exIdentify) identified[i] = true;
+    });
+  }
+
   const ranked = candidates
     .map((cand, i) => ({ cand, score: scores[i], why: explain[i], identified: identified[i], userScore: userScores[i], topicHits: topicHits[i].size }))
     .filter((r) => r.score > 0)
@@ -631,7 +642,7 @@ export function classify(product, context = {}) {
   const keyedReal = ranked.findIndex((r) => r.userScore > 0 && !r.cand.virtual);
   if (keyedReal > 0 && ranked[0].cand.virtual) ranked.unshift(...ranked.splice(keyedReal, 1));
 
-  const alternatives = ranked.slice(0, 4).map((r) => ({
+  let alternatives = ranked.slice(0, 4).map((r) => ({
     collectionId: r.cand.id, collectionName: r.cand.name, taxonomyKey: r.cand.taxonomyKey, score: Math.round(r.score * 10) / 10, isNew: r.cand.virtual,
   }));
 
@@ -689,6 +700,22 @@ export function classify(product, context = {}) {
     // An account you always file in one place is as good as your own keyword, when nothing else argues.
     else if (account && confidence >= threshold) confidence = Math.max(confidence, AUTO_FILE_CONFIDENCE);
   }
+  // (lab) What the neighbours said beside what the words said, for tools/qa/exemplars-bench.mjs diag.
+  if (LAB.exProbe) LAB.exProbe({ url: product?.url || '', top: top.cand.id, confidence, userScore: top.userScore, ranked: ranked.slice(0, 6).map((r) => ({ id: r.cand.id, score: r.score })), knn });
+  if (knn && top.cand.id && top.userScore === 0) {
+    const [bestId, bestShare] = knn.best;
+    // (lab) The saves most like this one went elsewhere: ask rather than file.
+    if (LAB.exVeto && confidence >= threshold && bestId && bestId !== top.cand.id && bestShare >= LAB.exVeto && knn.n >= (LAB.exVetoMin || 2)) confidence = Math.min(confidence, threshold - 0.05);
+    // (lab) The saves most like this one all went where the words point: file it.
+    else if (LAB.exAgree && confidence < AUTO_FILE_CONFIDENCE && bestId === top.cand.id && bestShare >= LAB.exAgree && knn.n >= (LAB.exAgreeMin || 3) && knn.topSim >= (LAB.exAgreeSim || 0.3)) confidence = Math.max(confidence, AUTO_FILE_CONFIDENCE);
+  }
+  // (lab) The tiles, ordered by the words and by the past saves most like this one. When that order
+  // puts another collection first and the pick is not sure enough to file without a look, it waits in
+  // Review with that one first.
+  if (knn && LAB.exRerank) {
+    alternatives = rerankWithExemplars(ranked, knn, LAB.exRerank, alternatives);
+    if (alternatives[0] && alternatives[0].collectionId !== top.cand.id && confidence < AUTO_FILE_CONFIDENCE && top.userScore === 0) confidence = Math.min(confidence, threshold - 0.05);
+  }
   const reason = describeWhy(top.why);
   if (confidence < threshold) {
     return finish({
@@ -729,6 +756,138 @@ function describeWhy(why) {
   }
   for (const [label, kws] of byField) parts.push(`${kws.join(', ')} in ${label}`);
   return parts.join('; ');
+}
+
+// --- (lab) exemplars: the past saves most like this one -------------------------------------------
+// The learned words add up what every save taught, word by word, so a post whose words were each filed
+// in several places gets a muddle. Exemplars keep each filed save whole instead, as its telling words
+// (salientTerms, single words and the account), with where it went: prefs.exemplars, newest last, at most
+// EXEMPLAR_CAP. At sorting time the saves sharing the most telling words with this one (cosine over
+// idf-weighted word sets, through an inverted index) vote for their collections.
+const EXEMPLAR_CAP = 1500;
+const EXEMPLAR_TERMS = 28;
+const EXEMPLAR_K = 8;
+
+export function exemplarTerms(product, salient = salientTerms(product)) {
+  // The account first, then the post's hashtags, then its words, so a cap keeps the telling ones.
+  const all = salient.filter((t) => LAB.exBigrams || !t.includes(' '));
+  const who = creatorTerm(product);
+  const tags = new Set((Array.isArray(product?.instagram?.hashtags) ? product.instagram.hashtags : []).map((h) => stem(normalizeText(h).replace(/\s+/g, ''))));
+  const ordered = [...(who && all.includes(who) ? [who] : []), ...all.filter((t) => tags.has(t) && t !== who), ...all.filter((t) => !tags.has(t) && t !== who)];
+  return [...new Set(ordered)].slice(0, LAB.exTerms || EXEMPLAR_TERMS);
+}
+const termsOf = (e) => (typeof e?.t === 'string' ? e.t.split(' ') : Array.isArray(e?.t) ? e.t : []);
+
+// Written into `next` (a copy learnFromCorrection or learnFromSaves made, whose list is its own).
+function rememberExemplar(next, product, salient, toId, options) {
+  const t = exemplarTerms(product, salient);
+  if (t.length < 2) return;
+  if (!Array.isArray(next.exemplars)) next.exemplars = [];
+  const list = next.exemplars;
+  const id = product?.id || null;
+  // A save moved again replaces what it taught before.
+  if (id) {
+    const at = list.findIndex((e) => e.i === id);
+    if (at >= 0) list.splice(at, 1);
+  }
+  // Terms as one string (none holds a space): about a third smaller than a list of them.
+  const e = { c: toId, t: t.join(' ') };
+  if (id) e.i = id;
+  if (!options.confirm) e.w = 1; // you put it there yourself
+  list.push(e);
+  const cap = LAB.exCap || EXEMPLAR_CAP;
+  if (list.length > cap) list.splice(0, list.length - cap);
+}
+
+// An inverted index of the exemplars, built once per list (a list is never changed in place).
+const exemplarIndexCache = new WeakMap();
+function exemplarIndex(list) {
+  let ix = exemplarIndexCache.get(list);
+  if (ix) return ix;
+  const post = new Map();
+  const terms = list.map(termsOf);
+  terms.forEach((ts, n) => {
+    for (const t of ts) {
+      let p = post.get(t);
+      if (!p) post.set(t, (p = []));
+      p.push(n);
+    }
+  });
+  const N = list.length;
+  const idf = new Map();
+  for (const [t, p] of post) idf.set(t, Math.log(1 + N / p.length));
+  const norm = new Float64Array(N);
+  terms.forEach((ts, n) => {
+    let s = 0;
+    for (const t of ts) s += idf.get(t) ** 2;
+    norm[n] = Math.sqrt(s) || 1;
+  });
+  ix = { post, idf, norm, N };
+  exemplarIndexCache.set(list, ix);
+  return ix;
+}
+
+// The vote of the K past saves most like this one: per collection the sum of their similarities
+// (vote), its share of the whole (share), the best collection and its share (best), how many saves
+// voted (n) and the closest one's similarity (topSim). null when no past save is like it.
+export function exemplarVote(product, list, candidates) {
+  const ix = exemplarIndex(list);
+  const q = exemplarTerms(product);
+  if (q.length < 2) return null;
+  const live = new Set(candidates.filter((c) => c.id).map((c) => c.id));
+  const unseen = Math.log(1 + ix.N);
+  const acc = new Map();
+  let qn = 0;
+  const who = creatorTerm(product);
+  for (const t of q) {
+    const p = ix.post.get(t);
+    const w = p ? ix.idf.get(t) : unseen;
+    qn += w * w;
+    if (!p) continue;
+    for (const n of p) {
+      const a = acc.get(n) || { s: 0, k: 0, who: false };
+      a.s += w * w;
+      a.k++;
+      if (t === who) a.who = true;
+      acc.set(n, a);
+    }
+  }
+  qn = Math.sqrt(qn) || 1;
+  const near = [];
+  for (const [n, a] of acc) {
+    const e = list[n];
+    if (!live.has(e.c)) continue;
+    // One shared word is chance; the account, or two words, is a likeness.
+    if (a.k < (LAB.exMinShared || 2) && !a.who) continue;
+    near.push({ c: e.c, sim: (a.s / (qn * ix.norm[n])) * (e.w ? LAB.exMoveW || 1 : 1) });
+  }
+  if (!near.length) return null;
+  near.sort((x, y) => y.sim - x.sim);
+  const top = near.slice(0, LAB.exK || EXEMPLAR_K);
+  const vote = new Map();
+  let sum = 0;
+  for (const x of top) {
+    const v = LAB.exPow ? x.sim ** LAB.exPow : x.sim;
+    vote.set(x.c, (vote.get(x.c) || 0) + v);
+    sum += v;
+  }
+  // A few faint likenesses are not a verdict: with exSmooth, the share is of the votes plus that much
+  // doubt, so it reaches 1 only as the neighbours get many and close.
+  const share = new Map([...vote].map(([c, v]) => [c, v / (sum + (LAB.exSmooth || 0))]));
+  const best = [...share].sort((a, b) => b[1] - a[1])[0];
+  return { vote, share, best, n: top.length, topSim: top[0].sim };
+}
+
+// Review's tiles: each candidate's score as a share of the best score, plus `weight` times its share of
+// the exemplar vote; collections only the exemplars name join in.
+function rerankWithExemplars(ranked, knn, weight, alternatives) {
+  const best = ranked.length ? ranked[0].score : 0;
+  const rows = ranked.map((r) => ({ id: r.cand.id, name: r.cand.name, taxonomyKey: r.cand.taxonomyKey, score: r.score, isNew: r.cand.virtual }));
+  return rows
+    .map((r) => ({ r, key: (best ? r.score / best : 0) + weight * ((r.id && knn.share.get(r.id)) || 0) }))
+    .sort((a, b) => b.key - a.key)
+    .slice(0, Math.max(4, alternatives.length))
+    .map(({ r }) => ({ collectionId: r.id, collectionName: r.name, taxonomyKey: r.taxonomyKey, score: Math.round(r.score * 10) / 10, isNew: r.isNew }));
 }
 
 // --- learning -------------------------------------------------------------------
@@ -804,6 +963,7 @@ function copyForLearning(prefs) {
   next.learnedKinds = { ...(next.learnedKinds || {}) };
   next.retailerPrefs = { ...(next.retailerPrefs || {}) };
   next.corrections = [...(next.corrections || [])];
+  if (Array.isArray(next.exemplars)) next.exemplars = [...next.exemplars];
   return next;
 }
 
@@ -828,6 +988,7 @@ function teach(next, product, fromId, toId, options) {
     for (const k of Object.keys(hp)) if (!hp[k]) delete hp[k];
     next.retailerPrefs[host] = hp;
   }
+  if (LAB.exemplars) rememberExemplar(next, product, terms, toId, options);
   // The log is of changes you made; keeping a suggestion isn't one.
   if (options.confirm) return;
   next.corrections.push({ at: new Date().toISOString(), itemId: product?.id || null, title: String(product?.title || '').slice(0, 120), from: fromId || null, to: toId, terms, strong: !!options.strong });
@@ -931,6 +1092,9 @@ export function forgetCollection(prefs, collectionId, replacementId = null) {
     if (Object.keys(e).length) rp[host] = e;
   }
   next.retailerPrefs = rp;
+  if (Array.isArray(next.exemplars)) {
+    next.exemplars = next.exemplars.map((e) => (e && e.c === collectionId ? (replacementId ? { ...e, c: replacementId } : null) : e)).filter(Boolean);
+  }
   next.corrections = (next.corrections || [])
     .map((c) => {
       if (c.to === collectionId) return replacementId ? { ...c, to: replacementId } : null;
