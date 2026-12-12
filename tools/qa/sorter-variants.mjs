@@ -249,3 +249,57 @@ Object.assign(VARIANTS, {
   'creator-strong': { ...creatorCalibSw, ...creatorLoyalSw, creatorFloor: true, creatorEmpty: true, creatorMentions: true, mentionNamed: true, creatorMentionsLearn: true },
   'creator-best': { ...creatorCalibSw, ...creatorLoyalSw, creatorFloor: true, creatorEmpty: true, creatorDisagree: 'weak', creatorMentions: true, mentionNamed: true, creatorMentionsLearn: true },
 });
+
+// combo-*: the best of each branch together. Members' switches are spread in order, so a later member's
+// key wins; COMBO_CONFLICTS lists every key two members set to different values.
+export const COMBO_CONFLICTS = [];
+function combo(name, members) {
+  const out = {};
+  const from = {};
+  for (const [label, sw] of members) {
+    for (const [k, v] of Object.entries(sw)) {
+      if (k in out && JSON.stringify(out[k]) !== JSON.stringify(v)) COMBO_CONFLICTS.push({ combo: name, key: k, was: out[k], from: from[k], now: v, by: label });
+      out[k] = v;
+      from[k] = label;
+    }
+  }
+  return out;
+}
+const V = VARIANTS;
+const textLowRisk = { stem: true, hashsplit: true, gloss: true, foreign: true };
+const comboA = [
+  ['vocab-best', V['vocab-best']],
+  ['text-low-risk', textLowRisk],
+  ['hashtags-field-learn-cap-w2', V['hashtags-field-learn-cap-w2']],
+  ['cooccur-groups', { ...V['cooccur-groups'], groupWeight: 0.5 }],
+  ['ranking-fill-mix', V['ranking-fill-mix']],
+  ['weights-s15', V['weights-s15']],
+  ['calibration-breadth', V['calibration-breadth']],
+];
+Object.assign(VARIANTS, {
+  'combo-a': combo('combo-a', comboA),
+  'combo-b': combo('combo-b', [
+    ...comboA.filter(([l]) => l !== 'cooccur-groups'),
+    ['text-emoji', { emoji: 'field' }],
+    ['cooccur-rec', V['cooccur-rec']],
+  ]),
+  'combo-c': combo('combo-c', [...comboA, ['learning-cap24-norm05', V['learning-cap24-norm05']]]),
+  'combo-d': combo('combo-d', [...comboA, ['nb-llr', V['nb-llr']]]),
+  'combo-e': combo('combo-e', [...comboA, ['creator-strong', V['creator-strong']]]),
+  'combo-all': combo('combo-all', [
+    ...comboA,
+    ['learning-cap24-norm05', V['learning-cap24-norm05']],
+    ['nb-llr', V['nb-llr']],
+    ['creator-strong', V['creator-strong']],
+    ['exemplars-tiles-veto', V['exemplars-tiles-veto']],
+  ]),
+  'combo-a-nocal': combo('combo-a-nocal', comboA.filter(([l]) => l !== 'calibration-breadth')),
+});
+
+// What `--variants shortlist` runs: the engine as it ships, each branch's recommended variant, and the combos.
+export const SHORTLIST = [
+  'base',
+  'vocab-best', 'text-mix-laugh', 'cooccur-groups1', 'hashtags-field-learn-cap-w2', 'ranking-fill-mix', 'weights-s15',
+  'calibration-breadth', 'calibration-single', 'nb-llr', 'learning-cap24-norm05', 'creator-strong', 'exemplars-tiles-veto',
+  'combo-a', 'combo-b', 'combo-c', 'combo-d', 'combo-e', 'combo-all', 'combo-a-nocal',
+];
