@@ -117,22 +117,27 @@ struct LibraryScreen: View {
     private func loadCollections() { collections = (try? model.library?.collections()) ?? [] }
 
     private var header: some View {
-        HStack(alignment: .center, spacing: 6) {
+        // At accessibility sizes the title and the buttons stack, so neither is squeezed ("Libr…", "Pl/a/y").
+        let large = typeSize.isAccessibilitySize
+        let layout = large ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12)) : AnyLayout(HStackLayout(alignment: .center, spacing: 6))
+        return layout {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Library").font(KSFont.display()).foregroundStyle(t.ink).lineLimit(1).minimumScaleFactor(0.7)
                     .accessibilityAddTraits(.isHeader)
                 Text(model.saves.count == 1 ? "1 save" : "\(model.saves.count.formatted()) saves")
                     .font(KSFont.note).foregroundStyle(t.inkMuted).monospacedDigit()
             }
-            Spacer(minLength: 0)
-            if !model.saves.isEmpty && !selecting { SwipePlayButton(title: "Library", ids: model.saves.map(\.id)) }
-            GlassEffectContainer(spacing: 10) {
-                HStack(spacing: 10) {
-                    if !model.saves.isEmpty { HeaderSelectButton(selecting: $selecting, selected: $selected) }
-                    Menu {
-                        Button("Import from Chrome", systemImage: "square.and.arrow.down") { importing = true }
-                    } label: { GlassIcon("ellipsis") }
-                    .accessibilityLabel("More")
+            if !large { Spacer(minLength: 0) }
+            HStack(spacing: 10) {
+                if !model.saves.isEmpty && !selecting { SwipePlayButton(title: "Library", ids: model.saves.map(\.id)) }
+                GlassEffectContainer(spacing: 10) {
+                    HStack(spacing: 10) {
+                        if !model.saves.isEmpty { HeaderSelectButton(selecting: $selecting, selected: $selected) }
+                        Menu {
+                            Button("Import from Chrome", systemImage: "square.and.arrow.down") { importing = true }
+                        } label: { GlassIcon("ellipsis") }
+                        .accessibilityLabel("More")
+                    }
                 }
             }
         }
