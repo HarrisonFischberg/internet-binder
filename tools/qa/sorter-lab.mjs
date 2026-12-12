@@ -2,7 +2,7 @@
 // The sorter lab: scores sorter ideas (tools/qa/sorter-variants.mjs) side by side, with no AI and no
 // network, the way the Share sheet files a save.
 //
-//   node tools/qa/sorter-lab.mjs [--variants base,idea,... | all | shortlist] [--suites challenge,wide,warm,real]
+//   node tools/qa/sorter-lab.mjs [--variants base,idea,... | all | shortlist | round2] [--suites challenge,wide,warm,real]
 //        [--export <library export .json>]   adds the real suite: the scorecard on your own library
 //        [--since YYYY-MM-DD] [--json] [--verbose]
 //        --variants shortlist: base, each branch's recommended variant and the combos (SHORTLIST in sorter-variants.mjs);
@@ -29,7 +29,7 @@ import { sharedProduct, libraryFor, outcomeOf } from './lib/firstpass.mjs';
 import { saveCapture } from '../../keepsake/src/shared/capture.js';
 import { setSorterLab, learnFromSaves, emptyPrefs } from '../../keepsake/src/shared/categorizer.js';
 import { score as scorecard } from './scorecard.mjs';
-import { VARIANTS, SHORTLIST } from './sorter-variants.mjs';
+import { VARIANTS, SHORTLIST, ROUND2 } from './sorter-variants.mjs';
 
 const tally = () => ({ n: 0, right: 0, wrong: 0, review: 0, waiting: 0, first: 0, top3: 0, ms: 0 });
 
@@ -139,7 +139,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
     if (a.startsWith('--')) acc.push([a.slice(2), list[i + 1] && !list[i + 1].startsWith('--') ? list[i + 1] : true]);
     return acc;
   }, []));
-  const variants = args.variants && args.variants !== true ? (args.variants === 'all' ? Object.keys(VARIANTS) : args.variants === 'shortlist' ? SHORTLIST : args.variants.split(',')) : Object.keys(VARIANTS);
+  const variants = args.variants && args.variants !== true ? (args.variants === 'all' ? Object.keys(VARIANTS) : args.variants === 'shortlist' ? SHORTLIST : args.variants === 'round2' ? ROUND2 : args.variants.split(',')) : Object.keys(VARIANTS);
   const suites = args.suites && args.suites !== true ? args.suites.split(',') : ['challenge', 'wide', 'warm', ...(args.export ? ['real'] : [])];
   const exportData = args.export ? JSON.parse(readFileSync(args.export, 'utf8')) : null;
   const results = await runLab({ variants, suites, exportData, since: args.since && args.since !== true ? args.since : '', verbose: !!args.verbose });

@@ -303,3 +303,26 @@ export const SHORTLIST = [
   'calibration-breadth', 'calibration-single', 'nb-llr', 'learning-cap24-norm05', 'creator-strong', 'exemplars-tiles-veto',
   'combo-a', 'combo-b', 'combo-c', 'combo-d', 'combo-e', 'combo-all', 'combo-a-nocal',
 ];
+
+// Round 2, after the first run on a real library (283 saves, learned from 1,104): there the evidence-breadth
+// rule (calibration-breadth) filed more wrong, not fewer, and nb-llr cut wrong filings and lifted the top three.
+// So these start from combo-a without calibration, try nb-llr and the learning change on top, and drop one
+// member at a time to see which ones earn their place.
+const core = comboA.filter(([l]) => l !== 'calibration-breadth');
+const nb = ['nb-llr', V['nb-llr']];
+const learn = ['learning-cap24-norm05', V['learning-cap24-norm05']];
+Object.assign(VARIANTS, {
+  'r2-nb': combo('r2-nb', [...core, nb]),
+  'r2-nb-soft': combo('r2-nb-soft', [...core, ['nb-llr-soft', { ...V['nb-llr'], nbScale: 1.5 }]]),
+  'r2-nb-single': combo('r2-nb-single', [...core, nb, ['calibration-single', V['calibration-single']]]),
+  'r2-learn': combo('r2-learn', [...core, learn]),
+  'r2-nb-learn': combo('r2-nb-learn', [...core, nb, learn]),
+  'r2-all': combo('r2-all', [...core, nb, learn, ['creator-strong', V['creator-strong']], ['exemplars-tiles-veto', V['exemplars-tiles-veto']]]),
+});
+for (const [label] of core) VARIANTS[`r2-nb-minus-${label.split('-')[0]}`] = combo(`r2-nb-minus-${label}`, [...core.filter(([l]) => l !== label), nb]);
+
+export const ROUND2 = [
+  'base', 'combo-a-nocal', 'combo-d',
+  'r2-nb', 'r2-nb-soft', 'r2-nb-single', 'r2-learn', 'r2-nb-learn', 'r2-all',
+  ...core.map(([label]) => `r2-nb-minus-${label.split('-')[0]}`),
+];
