@@ -221,6 +221,9 @@ final class ScreenshotTests: XCTestCase {
             XCTAssertTrue(keepsake.waitForExistence(timeout: 5), "Binder in the share sheet")
             keepsake.tap()
             let collections = safari.buttons["Collections"].firstMatch
+            // A learned destination opens compactly. An uncertain save already shows suggestions.
+            let change = safari.buttons["Change destination"].firstMatch
+            if change.waitForExistence(timeout: 3) { change.tap() }
             XCTAssertTrue(collections.waitForExistence(timeout: 10))
             // It stays open until Done or Undo (it used to drop a moment after it appeared).
             sleep(5)
@@ -251,6 +254,11 @@ final class ScreenshotTests: XCTestCase {
                 let review = safari.buttons["Review"].firstMatch
                 XCTAssertTrue(review.waitForExistence(timeout: 5))
                 XCTAssertFalse(review.isSelected, "Review still picked after filing it in a collection")
+                XCTAssertTrue(change.exists)
+                XCTAssertFalse(collections.exists)
+                let done = safari.buttons["Done"].firstMatch
+                XCTAssertTrue(done.isHittable)
+                XCTAssertLessThanOrEqual(done.frame.minY - review.frame.maxY, 24)
                 try shoot(safari, folder, "\(tag)-share-review-unpicked")
                 review.tap()
                 sleep(1)
