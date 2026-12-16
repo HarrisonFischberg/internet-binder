@@ -172,29 +172,22 @@
   "kindOf": "product",
   "urlKey": "goodreads.com/book/show/123-notes-on-gardens",
   "classify": {
-   "collectionId": null,
-   "collectionName": "Review",
-   "taxonomyKey": null,
-   "confidence": 0.5,
-   "reason": "Low confidence (50%) for “Garden & Outdoor Living”: “gardens” in title",
+   "collectionId": "79f8e6cd-a5fa-4e30-b1d1-4aabd1e72f4d",
+   "collectionName": "Home Decor",
+   "taxonomyKey": "home",
+   "confidence": 0.75,
+   "reason": "“gardens” in title",
    "isNew": false,
-   "isInbox": true,
+   "isInbox": false,
    "alternatives": [
     {
-     "collectionId": null,
-     "collectionName": "Garden & Outdoor Living",
-     "taxonomyKey": "garden",
-     "score": 3,
-     "isNew": true
+     "collectionId": "79f8e6cd-a5fa-4e30-b1d1-4aabd1e72f4d",
+     "collectionName": "Home Decor",
+     "taxonomyKey": "home",
+     "score": 9,
+     "isNew": false
     }
-   ],
-   "suggested": {
-    "collectionId": null,
-    "collectionName": "Garden & Outdoor Living",
-    "taxonomyKey": "garden",
-    "score": 3,
-    "isNew": true
-   }
+   ]
   }
  },
  {

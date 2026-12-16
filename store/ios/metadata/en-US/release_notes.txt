@@ -1,6 +1,3 @@
-A faster, lighter Binder:
+Internet Binder now uses its built-in sorter to choose a collection for new saves. You can still ask AI to help with filing.
 
-- Saving from other apps is quicker. Binder now does far less work to decide where a save goes.
-- The Wish List opens faster, and search keeps up as you type, even with a large library.
-- Your library takes about half the space on your device. Pictures kept with your saves are now stored once instead of twice. The first time you open this version, Binder tidies this up in the background, and nothing about your saves changes.
-- The Wish List shows that it is loading instead of an empty screen, with a Try again button if something goes wrong.
+Saved Google Maps links keep the place ID when the link includes extra tracking details, so you can get back to the right spot.
