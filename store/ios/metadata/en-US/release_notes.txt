@@ -1,3 +1,1 @@
-Internet Binder now uses its built-in sorter to choose a collection for new saves. You can still ask AI to help with filing.
-
-Saved Google Maps links keep the place ID when the link includes extra tracking details, so you can get back to the right spot.
+Search is faster in large libraries, even when you mistype a word.
