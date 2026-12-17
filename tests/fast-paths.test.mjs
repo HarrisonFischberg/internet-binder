@@ -131,3 +131,11 @@ test('undoWishStamps: a list read without pictures finds the same saves', async 
   assert.deepEqual([viaList.image, viaList.images], [picture, [picture]], 'the stored picture is untouched');
   assert.equal((await b.store.getItem(b.kept.id)).kind, 'product', 'what you kept is untouched');
 });
+
+test('search skips library preparation when there are no searchable terms', () => {
+  const items = [{ title: 'Coffee' }];
+  for (const query of ['', '   ', '…!']) {
+    const result = searchItems(items, query, () => assert.fail('unexpected collection lookup'));
+    assert.deepEqual(result, { results: [], query, corrected: false });
+  }
+});
