@@ -514,6 +514,38 @@ struct CaptureTests {
         #expect(try lib.save(saved.id)?.needsCollection == true)
     }
 
+    @Test func fixWithAIMapsNewlyIdentifiedReviewPlace() async throws {
+        struct PlaceProvider: NetworkTransport {
+            let map = FakeNetwork()
+
+            func send(_ request: URLRequest) async throws -> (status: Int, body: Data) {
+                guard request.url?.host() == "api.openai.com" else { return try await map.send(request) }
+                let answer = #"{"kind":"place","confidence":0.98,"title":"Café Lumen","details":{"locality":"Lisbon"},"reason":"A café in Lisbon"}"#
+                let body: [String: Any] = ["choices": [["message": ["content": answer]]], "output_text": answer]
+                return (200, try JSONSerialization.data(withJSONObject: body))
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("keepsake-ai-map-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let lib = try Library(path: dir.appendingPathComponent("library.sqlite").path, secrets: MemorySecrets(), transport: PlaceProvider())
+        try await lib.prepare()
+        try await lib.updateSettings(["ai": ["on": true, "provider": "openai"], "lookups": ["places": true]])
+        try await lib.setAIKey("sk-test")
+        let saved = try #require(try await lib.capture(product: Library.sharedProduct(url: "https://example.com/lumen", title: "Café Lumen", text: "Lisbon")).save)
+        #expect(saved.needsCollection)
+        let report = try await lib.fixWithAI([saved.id], mapPlaces: true)
+        #expect(report.error.isEmpty)
+        let after = try #require(try lib.save(saved.id))
+        #expect(after.kind == "place")
+        #expect(after.details?["lat"]?.number == 38.7139)
+        #expect(after.details?["lng"]?.number == -9.1394)
+        try await lib.undoAI(report.logIds ?? [])
+        #expect(try lib.save(saved.id)?.needsCollection == true)
+        #expect(try lib.save(saved.id)?.details?["lat"] == nil)
+    }
+
     struct RecipePage: NetworkTransport {
         func send(_ request: URLRequest) async throws -> (status: Int, body: Data) {
             #expect(request.url?.absoluteString == "https://www.example-recipes.com/apple-crisp/" && request.value(forHTTPHeaderField: "Cookie") == nil)

@@ -131,6 +131,57 @@ struct KindScreen: View {
     }
 }
 
+/// Both Review entry points act on the whole queue, even with a Library filter active.
+struct ReviewFixButton: View {
+    @Environment(LibraryModel.self) private var model
+    @Environment(\.ks) private var t
+    @State private var confirming = false
+    @State private var lookupsOn = false
+
+    var body: some View {
+        let saves = model.index.review
+        if !saves.isEmpty {
+            Button {
+                guard model.aiReady else {
+                    model.show("Turn on Apple Intelligence or set up Optional AI in Settings.")
+                    return
+                }
+                Task {
+                    let settings = try? await model.library?.settings()
+                    lookupsOn = (settings?["lookups"] as? [String: Any])?["places"] as? Bool ?? false
+                    confirming = true
+                }
+            } label: {
+                Label("Fix with AI", systemImage: "sparkles")
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(t.onAccent)
+                    .padding(.horizontal, 16).frame(minHeight: 44)
+                    .background(t.accent, in: Capsule())
+            }
+            .buttonStyle(PressStyle())
+            .disabled(model.aiRun != nil)
+            .accessibilityHint("Checks every save in Review, files confident matches and looks up places.")
+            .confirmationDialog(saves.count == 1 ? "Fix 1 save in Review?" : "Fix all \(saves.count) saves in Review?",
+                                isPresented: $confirming, titleVisibility: .visible) {
+                Button(lookupsOn ? "Fix with AI" : "Turn on OpenStreetMap and fix") {
+                    Task {
+                        if !lookupsOn {
+                            do { try await model.library?.updateSettings(["lookups": ["places": true]]) }
+                            catch { model.show("Couldn’t turn on place lookups. Try again."); return }
+                        }
+                        await model.fixWithAI(saves, mapPlaces: true)
+                    }
+                }
+                if !lookupsOn {
+                    Button("Fix without map lookups") { Task { await model.fixWithAI(saves) } }
+                }
+            } message: {
+                let reader = model.appleAI == .ready && !model.aiBackup ? "Apple Intelligence" : "Your AI provider"
+                Text("\(reader) will sort these saves. To pin confirmed places, OpenStreetMap receives each place’s name, city and street when known. You can review uncertain matches in Places.")
+            }
+        }
+    }
+}
+
 /// Review: saves Internet Binder wasn't sure where to put. Each shows why, and three places it most likely
 /// goes (Chrome's topSuggestions); one tap files it and teaches the categorizer.
 struct ReviewScreen: View {
@@ -151,22 +202,7 @@ struct ReviewScreen: View {
                         ScreenHeader(title: "Review", subtitle: "Internet Binder wasn't sure where these go")
                         if !saves.isEmpty { SwipePlayButton(title: "Review", ids: saves.map(\.id)) }
                     }
-                    if model.aiReady && !saves.isEmpty {
-                        let asking = model.aiRun != nil
-                        Button {
-                            Task { await model.fixWithAI(saves) }
-                        } label: {
-                            HStack(spacing: 8) {
-                                if asking { ProgressView().controlSize(.small) } else { Image(systemName: "sparkles") }
-                                Text(asking ? "Asking your AI…" : "Fix all \(saves.count) with AI")
-                            }
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(t.onAccent)
-                            .padding(.horizontal, 16).frame(minHeight: 44)
-                            .background(t.accent, in: Capsule())
-                        }
-                        .disabled(asking)
-                        .accessibilityHint("Sends each save's title and caption to your AI provider, which files the ones it's sure about.")
-                    }
+                    ReviewFixButton()
                     if saves.isEmpty {
                         EmptyNote(symbol: "checkmark.circle", text: "Nothing waiting. Everything has a home.")
                     }
@@ -261,7 +297,7 @@ extension LibraryModel {
     /// A few at a time, so the bar at the bottom can count and Stop works. One Undo takes back the whole run.
     /// `screen` opens the progress screen (Fix everything). More than one save keeps going when you leave
     /// the app (BackgroundWork); what iOS cuts off waits under "Finish fixing" on Home.
-    func fixWithAI(_ saves: [Save], screen: Bool = false) async {
+    func fixWithAI(_ saves: [Save], screen: Bool = false, mapPlaces: Bool = false) async {
         guard let lib = library, !saves.isEmpty, aiRun == nil else { return }
         aiRun = AIRun(done: 0, total: saves.count)
         workEnd = nil
@@ -286,13 +322,16 @@ extension LibraryModel {
         var logIds: [String] = []
         var error = ""
         let ids = saves.map(\.id)
-        if saves.count > 1 { aiFixLeft = ids }
+        if saves.count > 1 {
+            AIFixLeft.mapPlaces = mapPlaces
+            aiFixLeft = ids
+        }
         for start in stride(from: 0, to: ids.count, by: 3) {
             if aiRun?.stopping == true { break }
             let chunk = Array(ids[start..<min(start + 3, ids.count)])
             aiRun?.current = chunk
             do {
-                let r = try await lib.fixWithAI(chunk)
+                let r = try await lib.fixWithAI(chunk, mapPlaces: mapPlaces)
                 changed += r.changed
                 products += r.products ?? 0
                 filed += r.filed
@@ -454,7 +493,7 @@ struct FinishFixingButton: View {
         if !saves.isEmpty {
             HStack(spacing: 4) {
                 Button("Finish fixing \(saves.count) \(saves.count == 1 ? "save" : "saves") with AI", systemImage: "sparkles") {
-                    Task { await model.fixWithAI(saves, screen: true) }
+                    Task { await model.fixWithAI(saves, screen: true, mapPlaces: AIFixLeft.mapPlaces) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Button("Not now", systemImage: "xmark") { model.aiFixLeft = [] }

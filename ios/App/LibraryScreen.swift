@@ -5,8 +5,7 @@ import KeepsakeUI
 
 /// Library: Home's shape with everything in it. Your Collections, then your Lifestyle views, each a
 /// stack you open to see its saves; chips narrow it to one group, and filtering, searching or
-/// selecting lays the saves out as cards. Search sits at the top with paste-a-link beside it, so
-/// nothing floats over the saves.
+/// selecting lays the saves out as cards.
 struct LibraryScreen: View {
     let zoom: Namespace.ID
     @Environment(LibraryModel.self) private var model
@@ -78,6 +77,9 @@ struct LibraryScreen: View {
                     header
                     if model.loaded { searchField }
                     if !model.saves.isEmpty && query.isEmpty { filters }
+                    if filter == .review && query.isEmpty && !selecting {
+                        ReviewFixButton()
+                    }
                     content
                 }
                 .padding(.horizontal, 20)
@@ -117,15 +119,17 @@ struct LibraryScreen: View {
     private func loadCollections() { collections = (try? model.library?.collections()) ?? [] }
 
     private var header: some View {
-        HStack(alignment: .firstTextBaseline) {
+        // Stack the title and buttons at accessibility sizes.
+        let large = typeSize.isAccessibilitySize
+        let layout = large ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12)) : AnyLayout(HStackLayout(alignment: .center, spacing: 6))
+        return layout {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Library").font(KSFont.display()).foregroundStyle(t.ink)
+                Text("Library").font(KSFont.display()).foregroundStyle(t.ink).lineLimit(1).minimumScaleFactor(0.7)
                     .accessibilityAddTraits(.isHeader)
                 Text(model.saves.count == 1 ? "1 save" : "\(model.saves.count.formatted()) saves")
                     .font(KSFont.note).foregroundStyle(t.inkMuted).monospacedDigit()
             }
-            Spacer()
-            if !model.saves.isEmpty && !selecting { SwipePlayButton(title: "Library", ids: model.saves.map(\.id)) }
+            if !large { Spacer(minLength: 0) }
             GlassEffectContainer(spacing: 10) {
                 HStack(spacing: 10) {
                     if !model.saves.isEmpty { HeaderSelectButton(selecting: $selecting, selected: $selected) }
@@ -303,7 +307,6 @@ struct LibraryScreen: View {
 
     private func count(_ n: Int, _ noun: String) -> String { n == 1 ? "1 \(noun)" : "\(n) \(noun)s" }
 
-    /// Search, at the top, with paste-a-link beside it.
     @ViewBuilder private var searchField: some View {
         if model.saves.isEmpty {
             // Nothing to search yet: paste is the way in, so it says what it does.
@@ -322,32 +325,21 @@ struct LibraryScreen: View {
 
     private var searchRow: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass").font(.body.weight(.semibold)).foregroundStyle(t.inkMuted)
-                TextField(model.saves.count == 1 ? "Search 1 save" : "Search \(model.saves.count) saves", text: $query)
-                    .focused($searching)
-                    .submitLabel(.search)
-                    .foregroundStyle(t.ink)
-                if !query.isEmpty {
-                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(t.inkMuted) }
-                        .accessibilityLabel("Clear search")
-                        .frame(minWidth: 44, minHeight: 44)
-                }
+            Image(systemName: "magnifyingglass").font(.body.weight(.semibold)).foregroundStyle(t.inkMuted)
+            TextField(model.saves.count == 1 ? "Search 1 save" : "Search \(model.saves.count) saves", text: $query)
+                .focused($searching)
+                .submitLabel(.search)
+                .foregroundStyle(t.ink)
+            if !query.isEmpty {
+                Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(t.inkMuted) }
+                    .accessibilityLabel("Clear search")
+                    .frame(minWidth: 44, minHeight: 44)
             }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 52)
-            .background(t.well, in: Capsule())
-            .overlay(Capsule().strokeBorder(searching ? t.accent : t.rule, lineWidth: searching ? 1.5 : 1))
-            // The system Paste button reads the clipboard only when tapped, so iOS never asks to allow it.
-            PasteButton(payloadType: URL.self) { urls in
-                Task { await model.pasteLink(urls.first?.absoluteString) }
-            }
-            .labelStyle(.iconOnly)
-            .buttonBorderShape(.circle)
-            .controlSize(.large)
-            .tint(t.accentForWhiteGlyph)
-            .accessibilityLabel("Save the link you copied")
         }
+        .padding(.horizontal, 16)
+        .frame(minHeight: 52)
+        .background(t.well, in: Capsule())
+        .overlay(Capsule().strokeBorder(searching ? t.accent : t.rule, lineWidth: searching ? 1.5 : 1))
     }
 }
 
