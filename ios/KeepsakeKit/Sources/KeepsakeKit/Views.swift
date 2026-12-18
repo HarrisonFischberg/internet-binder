@@ -505,7 +505,10 @@ extension Library {
     public func aiBackupReady() async -> Bool { (try? await core.call("views.aiBackupReady") as? Bool) ?? false }
     /// Chrome's Fix with AI for any saves: reads each again (a product from its picture and shop page) and
     /// files the ones in Review the AI is confident about.
-    public func fixWithAI(_ ids: [String]) async throws -> AIFixReport { try await prepare(); return try await core.call("views.fixWithAI", [ids], as: AIFixReport.self) }
+    public func fixWithAI(_ ids: [String], mapPlaces: Bool = false) async throws -> AIFixReport {
+        try await prepare()
+        return try await core.call("views.fixWithAI", [ids, ["mapPlaces": mapPlaces]], as: AIFixReport.self)
+    }
     /// Import recipe from a link: the page you pasted fills this recipe (its recipe card, or AI reads it).
     public func importRecipe(_ id: String, link: String) async throws -> RecipeImport {
         try await prepare()
