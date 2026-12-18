@@ -1,1 +1,1 @@
-Search is faster in large libraries, even when you mistype a word.
+The Library has a wider search bar and a simpler header. In Review, tap Fix with AI to sort all waiting saves and add confirmed places to your map.
