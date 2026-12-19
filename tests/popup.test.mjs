@@ -237,6 +237,8 @@ test('popup: an Instagram post with 📍 in its caption is guessed as a place, n
 test('popup: the Saved overview asks for instagram.com access up front, and the hint goes once it is granted', async () => {
   F.state.granted = F.state.granted.filter((o) => !/instagram|\*:\/\/\*\//.test(o));
   await openPopup({ title: 'Saved', url: 'https://www.instagram.com/someone/saved/', images: [], image: '', price: null, schemaTypes: [] });
+  // The panel leaves loading before the async permission check completes.
+  for (let i = 0; i < 80 && !visible('igAccess'); i++) await settle(25);
   assert.ok(visible('igAccess'), 'the hint shows on the overview');
   assert.match(page.getElementById('igAccess').textContent, /doesn’t have access to instagram\.com/);
   const realRequest = F.chrome.permissions.request;
