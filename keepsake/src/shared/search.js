@@ -4,7 +4,7 @@
 // Where it appears sets the rank: title > tags > note > collection > source (shop, site, channel,
 // creator) > the rest (description, caption, ingredients, exercises, address, author…).
 
-const FIELD_WEIGHTS = { title: 50, topics: 35, note: 30, collection: 20, source: 15, text: 5 };
+const FIELD_WEIGHTS = Object.entries({ title: 50, topics: 35, note: 30, collection: 20, source: 15, text: 5 });
 
 export const normalize = (s) => String(s ?? '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[’']/g, '');
 const words = (s) => normalize(s).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
@@ -26,12 +26,15 @@ export function searchFields(item, collectionName = '') {
 
 // How well a save matches a query: 0 when any word is missing.
 export function scoreFields(fields, query) {
-  const terms = words(query);
+  return scoreTerms(fields, words(query));
+}
+
+function scoreTerms(fields, terms) {
   if (!terms.length) return 0;
   let total = 0;
   for (const t of terms) {
     let best = 0;
-    for (const [field, weight] of Object.entries(FIELD_WEIGHTS)) {
+    for (const [field, weight] of FIELD_WEIGHTS) {
       const text = fields[field];
       if (!text) continue;
       const at = text.indexOf(t);
@@ -104,6 +107,8 @@ export function correctQuery(query, allFields, wordLists = null) {
 // doesn't prepare the whole library again. Only for callers whose save objects are replaced, never
 // edited in place, when a save changes (the iOS list); a save filed under another name is prepared again.
 export function searchItems(items, query, nameOf = () => '', cache = null) {
+  const terms = words(query);
+  if (!terms.length) return { results: [], query, corrected: false };
   const entryFor = (i) => {
     const name = nameOf(i);
     const hit = cache && cache.get(i);
@@ -114,13 +119,13 @@ export function searchItems(items, query, nameOf = () => '', cache = null) {
   };
   const entries = items.map(entryFor);
   const fields = entries.map((e) => e.fields);
-  const run = (q) => items.map((item, n) => ({ item, score: scoreFields(fields[n], q) })).filter((r) => r.score > 0)
+  const run = (tokens) => items.map((item, n) => ({ item, score: scoreTerms(fields[n], tokens) })).filter((r) => r.score > 0)
     .sort((a, b) => b.score - a.score || (a.item.createdAt < b.item.createdAt ? 1 : -1));
-  let results = run(query);
+  let results = run(terms);
   if (results.length) return { results, query, corrected: false };
   const fixed = correctQuery(query, fields, entries.map((e) => (e.words ||= vocabOf(e.fields))));
   if (fixed) {
-    results = run(fixed);
+    results = run(words(fixed));
     if (results.length) return { results, query: fixed, corrected: true };
   }
   return { results: [], query, corrected: false };

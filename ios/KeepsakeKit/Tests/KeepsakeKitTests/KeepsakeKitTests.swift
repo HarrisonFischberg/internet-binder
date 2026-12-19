@@ -1024,10 +1024,10 @@ struct ListPictureTests {
     /// column rather than reading every save.
     @Test func purgeTrashStillRemovesOldSaves() async throws {
         let lib = try await library()
-        // The imported fixture already contains a dated deletion. Remove expired
-        // fixture entries before measuring the two records staged by this test.
-        await lib.tidied()
-        _ = try await lib.core.call("store.purgeTrash")
+        // The Chrome fixture includes a trashed item whose age changes with the test date.
+        // Start with empty Trash so only the two saves below participate in the count.
+        try await lib.restore(try lib.saves(trash: true).map(\.id))
+        #expect(try lib.saves(trash: true).isEmpty)
         let saves = try lib.saves()
         try await lib.trash([saves[0].id, saves[1].id])
         try await lib.database.pool.write {
