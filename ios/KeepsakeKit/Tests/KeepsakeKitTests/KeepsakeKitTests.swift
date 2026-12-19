@@ -753,6 +753,8 @@ struct FactTests {
         let path = dir.appendingPathComponent("library.sqlite").path
         let lib = try Library(path: path, secrets: MemorySecrets())
         _ = try await lib.importExport(try fixture("chrome-export"), replace: true)
+        // Finish the main app's backfill before simulating rows that only the extension opens.
+        await lib.tidied()
         try await lib.database.pool.write { try $0.execute(sql: "UPDATE item SET fact = NULL") }
         let share = try Library(path: path, secrets: MemorySecrets(), tidy: false)
         try await share.prepare()
