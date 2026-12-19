@@ -1,1 +1,1 @@
-Search is faster in large libraries, even when you mistype a word.
+Search responds faster as you type, especially when a short query has no matches or a word is misspelled.
