@@ -1,1 +1,3 @@
 Search responds faster as you type, especially when a short query has no matches or a word is misspelled.
+
+Use Fix with AI in Library Review to sort waiting saves, or in Places Review to check every place and add confirmed locations to the map. The Library also has a simpler header and a wider search bar.

@@ -26,6 +26,29 @@ final class SaveFlowTests: XCTestCase {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
     }
 
+    func testPlacesReviewFixesWholeQueue() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment["KEEPSAKE_DB"] = "uitest-\(UUID().uuidString)"
+        app.launchArguments += ["-importOnLaunch", fixture.replacingOccurrences(of: "chrome-export.json", with: "place-choices-export.json"), "-ksMode", "dark"]
+        app.launch()
+        tab(app, "Places")
+        let review = card(app, "Review ")
+        XCTAssertTrue(review.waitForExistence(timeout: 5))
+        review.tap()
+        let fix = app.buttons["fixPlacesReview"]
+        XCTAssertTrue(fix.waitForExistence(timeout: 5))
+        XCTAssertEqual(fix.label, "Fix with AI")
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.lifetime = .keepAlways
+        add(shot)
+        fix.tap()
+        XCTAssertTrue(app.buttons["Turn on OpenStreetMap and continue"].waitForExistence(timeout: 5))
+        // Apple Intelligence may finish one of the imported places while this screen opens.
+        let count = try XCTUnwrap(Int(review.label.split(separator: " ").last ?? ""))
+        let question = count == 1 ? "Fix 1 place in Review?" : "Fix all \(count) places in Review?"
+        XCTAssertTrue(app.staticTexts[question].exists)
+    }
+
     func testOpenAPlaceAndStampIt() {
         let app = launch(seeded: true)
         tab(app, "Library")

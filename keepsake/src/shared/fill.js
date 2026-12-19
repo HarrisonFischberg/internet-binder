@@ -308,10 +308,12 @@ export function placesToMap(items, tried = {}) {
 export async function mapPlace(store, id, deps) {
   const item = await store.getItem(id);
   if (!item || item.deletedAt || kindOf(item) !== 'place') return null;
-  if (item.details?.lat == null) {
-    await fillSave(store, id, { verify: true, review: placeReviewReasons(item).length > 0 }, deps);
+  // Explicit Review runs also fill missing details on saves that already have a pin.
+  const alreadyPinned = item.details?.lat != null;
+  if (!alreadyPinned || deps.review) {
+    await fillSave(store, id, { verify: true, review: !alreadyPinned && placeReviewReasons(item).length > 0 }, deps);
   }
   const after = (await store.getItem(id)) || item;
-  const outcome = after.details?.lat != null ? 'pinned' : after.placeChoices?.length ? 'choose' : 'unclear';
+  const outcome = after.details?.lat != null ? (alreadyPinned && deps.review ? 'existing' : 'pinned') : after.placeChoices?.length ? 'choose' : 'unclear';
   return { outcome, title: after.title, key: placeLookupKey(after) };
 }

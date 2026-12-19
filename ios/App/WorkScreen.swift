@@ -24,6 +24,10 @@ extension LibraryModel.AIRun {
 /// closed): Home offers "Finish fixing" with them.
 enum AIFixLeft {
     private static let key = "ks.aiFixLeft"
+    static var mapPlaces: Bool {
+        get { UserDefaults.standard.bool(forKey: "ks.aiFixMapPlaces") }
+        set { UserDefaults.standard.set(newValue, forKey: "ks.aiFixMapPlaces") }
+    }
     static var ids: [String] {
         get { UserDefaults.standard.stringArray(forKey: key) ?? [] }
         set { if newValue.isEmpty { UserDefaults.standard.removeObject(forKey: key) } else { UserDefaults.standard.set(newValue, forKey: key) } }
