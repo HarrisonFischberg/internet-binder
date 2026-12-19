@@ -33,7 +33,7 @@ public enum InstagramPage {
         request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
         // Instagram serves its full public page to a browser; this is Safari on iPhone.
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-        guard let (status, body) = try? await transport.send(request), (200..<300).contains(status) else { return nil }
+        guard let (status, body) = try? await transport.send(request, limit: 8_000_000), (200..<300).contains(status) else { return nil }
         let bundle = Self.bundle(fromHTML: String(decoding: body, as: UTF8.self))
         return bundle["loginWall"] as? Bool == true ? nil : bundle
     }
@@ -107,26 +107,34 @@ extension Library {
     /// post on X is read from X's embed data the same way (unless Settings → X says not to), and any
     /// other link from what its site publishes for previews (unless Settings → Links says not to).
     public func sharedProduct(url: String?, title: String?, text: String?, transport: NetworkTransport = URLSessionTransport()) async -> [String: Any] {
-        var p = Self.sharedProduct(url: url, title: title, text: text)
+        let evidence = ShareEvidence(explicitURL: url, title: title, fragments: [text].compactMap { $0 })
+        return await sharedProduct(evidence: evidence, transport: transport)
+    }
+
+    public func sharedProduct(evidence: ShareEvidence, transport: NetworkTransport = URLSessionTransport()) async -> [String: Any] {
+        let url = evidence.url
+        var p = Self.sharedProduct(url: url, title: evidence.title, text: evidence.text)
         // A post on X: its embed data (XPost.swift).
         if XPost.isPost(url) { return await withXPost(p, transport: transport) }
         // Any other app's link (TikTok, YouTube, Reddit, Pinterest, a web page…): what its site publishes (LinkReader.swift).
         if LinkReader.canRead(url) { return await withLinkRead(p, transport: transport) }
         guard let url, InstagramPage.isPost(url) else { return p }
         let settings = (try? await settings()) ?? [:]
-        if (settings["instagram"] as? [String: Any])?["readPostDetails"] as? Bool == false { return p }
-        guard let bundle = await InstagramPage.read(url, transport: transport) else { return p }
+        if (settings["instagram"] as? [String: Any])?["readPostDetails"] as? Bool == false { p["igRead"] = "off"; return p }
+        guard let bundle = await InstagramPage.read(url, transport: transport) else { p["igRead"] = "none"; return p }
         let meta = bundle["meta"] as? [String: String] ?? [:]
         p["igBundle"] = bundle
         p["sparse"] = false
         // The title Chrome's import gives a post (post.js titleFromCaption), not Instagram's
         // "Name on Instagram: …" line.
         let post = (try? await core.call("KeepsakeCore.post.parsePostBundle", [bundle, url])) as? [String: Any]
-        if title == nil || title?.isEmpty == true {
+        if evidence.title == nil || ((post?["caption"] as? String)?.count ?? 0) > (evidence.text?.count ?? 0) {
             if let t = post?["title"] as? String, !t.isEmpty { p["title"] = t }
             else if let t = meta["og:title"], !t.isEmpty { p["title"] = t }
         }
-        if let d = meta["og:description"], p["description"] == nil { p["description"] = d }
+        if let caption = post?["caption"] as? String, !caption.isEmpty {
+            if caption.count > (evidence.text?.count ?? 0) { p["description"] = caption }
+        } else if let d = meta["og:description"], p["description"] == nil { p["description"] = d }
         if let img = meta["og:image"], !img.isEmpty { p["image"] = img }
         return p
     }

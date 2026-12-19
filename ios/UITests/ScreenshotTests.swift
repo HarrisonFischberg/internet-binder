@@ -207,15 +207,23 @@ final class ScreenshotTests: XCTestCase {
             safari.launch()
             safari.open(URL(string: "https://example.com/?shot=\(UUID().uuidString.prefix(6))")!)
             sleep(4)
-            safari.buttons["MoreMenuButton"].tap()   // Safari's Page Menu holds Share
+            let menu = safari.buttons["MoreMenuButton"]
             let shareItem = safari.descendants(matching: .any).matching(NSPredicate(format: "label == 'Share'")).firstMatch
-            XCTAssertTrue(shareItem.waitForExistence(timeout: 5))
+            // Safari can dismiss its menu when the new page finishes loading.
+            for _ in 0..<2 {
+                if menu.waitForExistence(timeout: 5), menu.isHittable { menu.tap() }
+                if shareItem.waitForExistence(timeout: 5) { break }
+            }
+            guard shareItem.exists else { XCTFail("Safari did not show Share"); return }
             shareItem.tap()
             sleep(2)
             let keepsake = safari.descendants(matching: .any).matching(NSPredicate(format: "label == 'Binder'")).firstMatch
             XCTAssertTrue(keepsake.waitForExistence(timeout: 5), "Binder in the share sheet")
             keepsake.tap()
             let collections = safari.buttons["Collections"].firstMatch
+            // A learned destination opens compactly. An uncertain save already shows suggestions.
+            let change = safari.buttons["Change destination"].firstMatch
+            if change.waitForExistence(timeout: 3) { change.tap() }
             XCTAssertTrue(collections.waitForExistence(timeout: 10))
             // It stays open until Done or Undo (it used to drop a moment after it appeared).
             sleep(5)
@@ -246,6 +254,11 @@ final class ScreenshotTests: XCTestCase {
                 let review = safari.buttons["Review"].firstMatch
                 XCTAssertTrue(review.waitForExistence(timeout: 5))
                 XCTAssertFalse(review.isSelected, "Review still picked after filing it in a collection")
+                XCTAssertTrue(change.exists)
+                XCTAssertFalse(collections.exists)
+                let done = safari.buttons["Done"].firstMatch
+                XCTAssertTrue(done.isHittable)
+                XCTAssertLessThanOrEqual(done.frame.minY - review.frame.maxY, 24)
                 try shoot(safari, folder, "\(tag)-share-review-unpicked")
                 review.tap()
                 sleep(1)

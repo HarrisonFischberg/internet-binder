@@ -210,12 +210,21 @@ struct ReviewScreen: View {
                 }
                 Menu {
                     Button("New collection…", systemImage: "plus") { model.newCollectionFor = [save.id] }
-                    ForEach(destinations) { d in Button(d.label) { file(save, d.value, d.label) } }
+                    Section("Lifestyle") {
+                        ForEach(destinations.filter { $0.group == "lifestyle" }) { d in
+                            Button(d.label) { file(save, d.value, d.label) }
+                        }
+                    }
+                    Section("Collections") {
+                        ForEach(destinations.filter { $0.group != "lifestyle" }) { d in
+                            Button(d.label) { file(save, d.value, d.label) }
+                        }
+                    }
                 } label: {
-                    Text("Another collection…").font(.subheadline.weight(.semibold)).foregroundStyle(t.inkMuted)
+                    Text("More destinations…").font(.subheadline.weight(.semibold)).foregroundStyle(t.inkMuted)
                         .underline().padding(.horizontal, 6).frame(minHeight: 44)
                 }
-                .accessibilityLabel("More")
+                .accessibilityLabel("Lifestyle or another collection")
             }
         }
         .padding(14).ksSurface()

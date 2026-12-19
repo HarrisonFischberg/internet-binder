@@ -30,6 +30,13 @@ final class ShareViewController: UIViewController {
         isModalInPresentation = true
         view.backgroundColor = .systemBackground
         state.finish = { [weak self] in self?.extensionContext?.completeRequest(returningItems: nil) }
+        // Start compact. Some hosts keep their own height, so the SwiftUI
+        // layout also keeps the confirmation and footer together independently.
+        preferredContentSize = CGSize(width: 390, height: 408)
+        state.requestHeight = { [weak self] height in
+            guard let self, abs(preferredContentSize.height - height) > 1 else { return }
+            preferredContentSize = CGSize(width: preferredContentSize.width, height: height)
+        }
         let look = Appearance.load()
         let host = UIHostingController(rootView: ShareCard(state: state).keepsakeAppearance(look))
         // Light or dark, as the chosen appearance is.
@@ -48,8 +55,18 @@ final class ShareViewController: UIViewController {
             watching.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [session = state.session] _ in ShareTrace.note(session, word) })
         }
         // From the first moment: if iOS takes the sheet away before Done, a notice still says what happened.
-        state.keepNoticeReady()
-        state.capture = Task { [state] in await state.save(items: extensionContext?.inputItems as? [NSExtensionItem] ?? []) }
+        state.retry = { [weak self] in
+            // One save at a time: a second tap on Try again does nothing while the first is still going.
+            guard let self, !state.running else { return }
+            state.running = true
+            let items = extensionContext?.inputItems as? [NSExtensionItem] ?? []
+            state.phase = .saving
+            state.keepNoticeReady()
+            state.readingNote = nil
+            state.readSkipped = false
+            state.capture = Task { [state] in await state.save(items: items) }
+        }
+        state.retry()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -146,8 +163,6 @@ final class ShareState {
     /// The two libraries a save can live in.
     enum Shelf: Hashable { case collections, lifestyle }
     static let review = "review"
-    /// What's already waiting in Review (not counting this save).
-    var waiting = Library.Waiting()
     var phase: Phase = .saving
     var save: Save?
     var destinations: [Destination] = []
@@ -155,21 +170,35 @@ final class ShareState {
     var shelfPreview = Library.Shelf()
     var destination: String?          // Destination.value, or `review`
     var destinationLabel = ""
-    /// The library being looked through; nil shows the two library cards.
+    /// The library being looked through; nil shows the confirmation.
     var shelf: Shelf?
-    var touched = false
+    var readingNote: String?
     /// It wasn't sure where this goes (it's waiting in Review): the three likeliest homes, shown as
     /// tiles in place of the two library cards. Empty when it filed the save by itself.
     private(set) var picks: [Destination] = []
     /// Whether the sorter ranked any of them; if not, they're the places you file to most, and the sheet says so.
     private(set) var picksSorted = false
-    /// The choices can be drawn in their final shape: at once when it filed itself, and once the groups
-    /// are read when it's waiting in Review (the tiles need them).
+    /// Wait for the filing destination and suggestions before showing the controls.
     private(set) var ready = false
     var note = ""
+    var requestHeight: (CGFloat) -> Void = { _ in }
+    private(set) var previewHost: String?
+    private(set) var previewTitle: String?
     var finish: () -> Void = {}
+    var retry: () -> Void = {}
     /// Reading and saving what was shared; Done waits on it if it's still going.
     var capture: Task<Void, Never>?
+    var running = false
+    var errorMessage: String?
+    private(set) var filing = false
+    private var read: Task<[String: Any], Never>?
+    var canSkip: Bool { read != nil && read?.isCancelled == false }
+    var readSkipped = false
+    func skipRead() {
+        guard let read, !read.isCancelled else { return }
+        readSkipped = true
+        read.cancel()
+    }
     /// Done or Undo was tapped: the sheet is on its way out, so a second tap does nothing.
     private(set) var closing = false
     private var library: Library?
@@ -178,6 +207,7 @@ final class ShareState {
     /// This opening of the sheet, for its standby notice (SaveNotice.standby).
     let session = UUID().uuidString
     private var standby: Task<Void, Never>?
+    private var noticeAllowed = false
 
     /// What the standby notice should say now; nil when there's nothing to say (a duplicate, a failure).
     private var standbyNow: SaveNotice.Standby? {
@@ -193,7 +223,8 @@ final class ShareState {
     func keepNoticeReady() {
         guard standby == nil else { return }
         standby = Task { [weak self] in
-            guard await SaveNotice.allowed() else { return }
+            guard await SaveNotice.allowed(), !Task.isCancelled else { return }
+            self?.noticeAllowed = true
             while !Task.isCancelled, let self {
                 await self.pushNoticeBack()
                 try? await Task.sleep(for: SaveNotice.standbyBeat)
@@ -202,33 +233,68 @@ final class ShareState {
     }
 
     private func pushNoticeBack() async {
-        guard onScreen || closing, standby?.isCancelled == false, let what = standbyNow else { return }
+        guard noticeAllowed, onScreen || closing, standby?.isCancelled == false, let what = standbyNow else { return }
         await SaveNotice.standby(session, what)
     }
 
     /// Done, Undo, a duplicate or a failure: no standby notice any more.
     private func endNotice() async {
         standby?.cancel()
-        await standby?.value
-        SaveNotice.endStandby(session)
+        // Before permission is granted there is no notice to cancel. Do not hold
+        // the host open waiting for a permission query or an unscheduled request.
+        if noticeAllowed {
+            await standby?.value
+            SaveNotice.endStandby(session)
+        }
+        standby = nil
+        noticeAllowed = false
     }
 
     func save(items: [NSExtensionItem]) async {
+        running = true
+        defer { running = false }
         let shared = await SharedContent.read(from: items)
+        previewHost = (shared.url ?? shared.page?["url"] as? String).flatMap { URL(string: $0)?.host }
+        previewTitle = shared.title ?? shared.page?["title"] as? String
         ShareTrace.note(session, "read what was shared")
         do {
             let library = try ShareLibrary.open()
             self.library = library
+            guard shared.page != nil || shared.url != nil || shared.image != nil || shared.title != nil || shared.text != nil else {
+                phase = .failed("No readable link, text or image came through.")
+                await endNotice()
+                return
+            }
             var product: [String: Any]
             // A post on X opened in Safari: X's page has no text until its script runs, so its embed data is read too.
             if let page = shared.page {
                 product = await library.withXPost(page)
                 // A page whose own tags said little (a TikTok or Reddit post in Safari): its site's public data too.
                 if product["xBundle"] == nil, ((product["description"] as? String) ?? "").count < 40 { product = await library.withLinkRead(product) }
-            } else { product = await library.sharedProduct(url: shared.url, title: shared.title, text: shared.text) }
+            } else if shared.url != nil {
+                let lookup = Task { await library.sharedProduct(evidence: shared.evidence) }
+                read = lookup
+                // Preserve quick metadata responses without holding a usable
+                // caption behind the full public-page timeout on a slow connection.
+                let deadline = shared.evidence.hasStructuredCaption ? Task {
+                    try await Task.sleep(for: .milliseconds(750))
+                    lookup.cancel()
+                } : nil
+                product = await lookup.value
+                deadline?.cancel()
+                read = nil
+            } else {
+                product = Library.sharedProduct(url: nil, title: shared.title, text: shared.text)
+            }
             // A screenshot or photo with no link: its picture and the text read from it, on this device.
             if shared.page == nil, shared.url == nil, let image = shared.image {
                 product = await ImageCapture.product(from: image)
+            }
+            let status = (product["igRead"] ?? product["xRead"] ?? product["linkRead"]) as? String
+            if status == "off" {
+                readingNote = "Public lookup is off. Saved what the app shared."
+            } else if status == "none" || (readSkipped && product["igBundle"] == nil && product["xBundle"] == nil && product["linkBundle"] == nil) {
+                readingNote = shared.text == nil ? "No public details came through. You can add a note or choose a destination." : "Filed using the shared text. No extra details came through."
             }
             let result = try await library.capture(product: product)
             if let dup = result.duplicateOf {
@@ -254,22 +320,25 @@ final class ShareState {
             // Where it went, as far as the save itself says (the exact name follows below).
             destinationLabel = s.hasOwnView ? KindStyle(s.kind).plural
                 : (s.collectionId ?? "").isEmpty ? "Review" : (result.destination ?? "")
-            // It filed itself: the two library cards show at once, as they always have. Headed for Review:
-            // the choices wait a moment for the groups, so the three tiles are drawn once, in place.
-            ready = s.hasOwnView || !(s.collectionId ?? "").isEmpty
+            // Wait for destination IDs before allowing a move.
+            ready = false
             phase = .saved
             ShareTrace.note(session, "saved")
-            // It's in the library: from here the standby notice says so, before anything else is read or drawn.
+            // It's in the library: from here the standby notice says so, before anything else is read or
+            // drawn. iOS has stopped the sheet for memory right after a save; the notice must not say "Not saved yet".
             await pushNoticeBack()
             Haptic.saved()
             Haptic.readyFiled()
             destinations = (try? await library.destinations()) ?? []
             shelfPreview = (try? library.shelf(excluding: s.id)) ?? Library.Shelf()
-            waiting = (try? library.waiting(excluding: s.id)) ?? Library.Waiting()
             let here = s.hasOwnView ? "kind:\(s.kind)" : s.collectionId
             if let d = destinations.first(where: { $0.value == here }) {
                 destination = d.value
                 destinationLabel = d.label
+            } else if let here, !here.isEmpty {
+                // If the list read failed, don't claim a persisted save moved to Review.
+                destination = here
+                if destinationLabel.isEmpty { destinationLabel = "Collections" }
             } else {
                 destination = Self.review
                 destinationLabel = "Review"
@@ -279,6 +348,7 @@ final class ShareState {
             ready = true
             library.trim()
             UIAccessibility.post(notification: .announcement, argument: "Saved to \(destinationLabel)")
+            await pushNoticeBack()
         } catch {
             phase = .failed(error.localizedDescription)
             ShareTrace.note(session, "failed")
@@ -308,63 +378,76 @@ final class ShareState {
         shelfPreview.saves.filter { s in d.kind.map { s.kind == $0 } ?? (s.collectionId == d.value) }
     }
 
-    func members(_ shelf: Shelf) -> [Save] {
-        shelfPreview.saves.filter { shelf == .lifestyle ? $0.hasOwnView : !($0.collectionId ?? "").isEmpty }
-    }
-
     func open(_ shelf: Shelf?) {
-        touched = true
         Haptic.pageTurned()
         self.shelf = shelf
     }
 
-    /// Puts it in a group, then shows the two libraries again with where it went.
-    func put(_ d: Destination) { put(d.value, d.label) }
+    /// A choice appears as selected only after the write completes. The sheet
+    /// stays open on errors so the user can retry without losing their save.
+    func put(_ d: Destination) { file(destination: d.value) }
 
-    private func put(_ value: String, _ label: String) {
-        guard let save, let library else { return }
-        touched = true
-        destination = value
-        destinationLabel = label
-        shelf = nil
-        Haptic.dropped()
-        UIAccessibility.post(notification: .announcement, argument: "Going to \(label)")
-        Task { _ = try? await library.put([save.id], in: value) }
-    }
-
-    /// Not sure yet: it waits in Review, where Internet Binder suggests a home later.
     func toReview() {
-        guard let save, let library, destination != Self.review else { shelf = nil; return }
-        touched = true
-        destination = Self.review
-        destinationLabel = "Review"
-        shelf = nil
-        Haptic.settled()
-        UIAccessibility.post(notification: .announcement, argument: "Going to Review")
-        Task { try? await library.toReview([save.id]) }
+        guard destination != Self.review else { shelf = nil; return }
+        file(destination: Self.review)
     }
 
     func createCollection(_ name: String) {
-        let name = name.trimmingCharacters(in: .whitespaces)
-        guard let library, !name.isEmpty else { return }
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { file(destination: "", creating: name) }
+    }
+
+    private func file(destination value: String, creating name: String? = nil) {
+        guard !filing, !closing, ready, let save, let library else { return }
+        filing = true
         Task {
-            guard let c = try? await library.createCollection(named: name) else { Haptic.refused(); return }
-            destinations = (try? await library.destinations()) ?? destinations
-            put(c.id, c.name)
+            defer { filing = false }
+            do {
+                var target = value
+                if let name {
+                    let collection = try await library.createCollection(named: name)
+                    target = collection.id
+                    destinations = try await library.destinations()
+                }
+                let label: String
+                if target == Self.review {
+                    try await library.toReview([save.id])
+                    label = "Review"
+                } else {
+                    label = try await library.put([save.id], in: target)
+                }
+                destination = target
+                destinationLabel = label
+                self.save = (try? library.save(save.id)) ?? save
+                shelf = nil
+                Haptic.dropped()
+                UIAccessibility.post(notification: .announcement, argument: "Saved to \(label)")
+                await pushNoticeBack()
+            } catch {
+                errorMessage = "Couldn’t move this save. Check its destination and try again."
+                Haptic.refused()
+            }
         }
     }
 
     func undo() {
-        guard !closing else { return }
+        guard !filing, !closing, let save, let library else { return }
         closing = true
         ShareTrace.note(session, "Undo")
-        Haptic.undo()
-        guard let save, let library else { finish(); return }
-        // The save is gone before the sheet is; telling iCloud can wait for the moment after.
         Task {
+            // The notice goes first: if iOS stops the sheet in between, a kept save with no notice is the
+            // safer end than "Saved to …" for a save that is gone.
             await endNotice()
-            try? await library.undoSave(save.id)
-            closeThen { [self] in await sendToICloud(save.id) }
+            do {
+                try await library.undoSave(save.id)
+                Haptic.undo()
+                closeThen { [self] in await sendToICloud(save.id) }
+            } catch {
+                closing = false
+                keepNoticeReady()
+                errorMessage = "Couldn’t undo this save. Try again."
+                Haptic.refused()
+            }
         }
     }
 
@@ -387,24 +470,24 @@ final class ShareState {
     /// The tap answers at once (a tap you feel, the sheet goes); the note, the sorter's lesson, the
     /// notification and iCloud finish in the moment after, while iOS keeps the extension alive for them.
     func done() {
-        guard !closing else { return }
+        guard !filing, !closing else { return }
         closing = true
         ShareTrace.note(session, "Done")
-        // A firm press you can't miss; the sheet goes as soon as it has played.
+        // Nothing was saved and nothing is on its way: just close.
+        if case .failed = phase { finish(); return }
+        if case .duplicate = phase { finish(); return }
         Haptic.filed()
-        let note = note.trimmingCharacters(in: .whitespaces), capture = capture
+        let note = note.trimmingCharacters(in: .whitespacesAndNewlines), capture = capture
         closeThen { [self] in
-            // Done while it still says Saving: let the save land first instead of dropping it.
+            // Done while it is still saving: let the save land first instead of dropping it.
             await capture?.value
             // The real notice comes next, so the standby one goes.
             await endNotice()
-            guard let save, let library else { return }
-            let kept: Bool
-            if case .saved = phase { kept = true } else { kept = false }
+            guard case .saved = phase, let save, let library else { return }
             if !note.isEmpty { try? await library.update(save.id, ["note": note]) }
+            await SaveNotice.post(id: save.id, title: save.title, destination: destinationLabel)
             // Kept where it went: that's a choice the sorter learns from (a save you moved already taught it).
-            if kept { try? await library.confirmFiling(save.id) }
-            if kept { await SaveNotice.post(id: save.id, title: save.title, destination: destinationLabel) }
+            try? await library.confirmFiling(save.id)
             await sendToICloud(save.id)
         }
     }
@@ -435,50 +518,56 @@ final class ShareState {
 struct SharedContent {
     var page: [String: Any]?
     var image: UIImage?
-    var url: String?
-    var title: String?
-    var text: String?
+    var evidence = ShareEvidence(explicitURL: nil, title: nil, fragments: [])
+    var url: String? { evidence.url }
+    var title: String? { evidence.title }
+    var text: String? { evidence.text }
 
     static func read(from items: [NSExtensionItem]) async -> SharedContent {
         var out = SharedContent()
+        var url: String?
+        var title: String?
+        var fragments: [String] = []
+        var imageProvider: NSItemProvider?
         for item in items {
-            if out.title == nil, let t = item.attributedContentText?.string, !t.isEmpty { out.title = t }
+            if let t = item.attributedContentText?.string, !t.isEmpty {
+                if title == nil { title = t } else { fragments.append(t) }
+            }
             for provider in item.attachments ?? [] {
-                if out.page == nil, provider.hasItemConformingToTypeIdentifier(UTType.propertyList.identifier),
+                if provider.hasItemConformingToTypeIdentifier(UTType.propertyList.identifier),
                    let dict = try? await provider.loadItem(forTypeIdentifier: UTType.propertyList.identifier) as? NSDictionary,
                    let results = dict[NSExtensionJavaScriptPreprocessingResultsKey] as? [String: Any] {
                     if let json = results["product"] as? String, !json.isEmpty,
                        let product = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] {
                         out.page = product
+                        return out
                     }
-                    out.url = out.url ?? (results["url"] as? String)
-                    out.title = out.title ?? (results["title"] as? String)
-                } else if out.url == nil, provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
-                          let url = try? await provider.loadItem(forTypeIdentifier: UTType.url.identifier) as? URL {
-                    out.url = url.absoluteString
-                } else if out.image == nil, provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
-                          let item = try? await provider.loadItem(forTypeIdentifier: UTType.image.identifier) {
-                    // Read no bigger than a screenshot: a full-size photo decoded whole is more memory than
-                    // the share sheet has (ImageCapture.load).
-                    if let img = item as? UIImage { out.image = img }
-                    else if let u = item as? URL { out.image = ImageCapture.load(u) }
-                    else if let data = item as? Data { out.image = ImageCapture.load(data) }
-                } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
-                          let text = try? await provider.loadItem(forTypeIdentifier: UTType.plainText.identifier) as? String {
-                    // Many apps share a link inside text ("Look at this https://…").
-                    if out.url == nil, let found = text.firstLink { out.url = found }
-                    out.text = text
+                    url = url ?? (results["url"] as? String)
+                    title = title ?? (results["title"] as? String)
+                }
+                if url == nil, provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
+                   let link = try? await provider.loadItem(forTypeIdentifier: UTType.url.identifier) as? URL,
+                   ["http", "https"].contains(link.scheme?.lowercased() ?? "") {
+                    url = link.absoluteString
+                }
+                if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
+                   let text = try? await provider.loadItem(forTypeIdentifier: UTType.plainText.identifier) as? String {
+                    fragments.append(text)
+                }
+                if imageProvider == nil, provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                    imageProvider = provider
                 }
             }
         }
+        out.evidence = ShareEvidence(explicitURL: url, title: title, fragments: fragments)
+        // Avoid decoding a full image when a usable link already came through.
+        if out.url == nil, let provider = imageProvider,
+           let item = try? await provider.loadItem(forTypeIdentifier: UTType.image.identifier) {
+            if let img = item as? UIImage { out.image = img }
+            else if let u = item as? URL { out.image = ImageCapture.load(u) }
+            else if let data = item as? Data { out.image = ImageCapture.load(data) }
+        }
         return out
-    }
-}
-
-extension String {
-    var firstLink: String? {
-        let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
-        return detector?.firstMatch(in: self, range: NSRange(startIndex..., in: self))?.url?.absoluteString
     }
 }
 
@@ -487,7 +576,16 @@ struct ShareCard: View {
     @Environment(\.ks) private var t
     @Environment(\.accessibilityReduceMotion) private var reduce
     @Environment(\.dynamicTypeSize) private var typeSize
-    @State private var appeared = false
+    @State private var expanded = false
+    @State private var showProgress = false
+    @State private var contentHeight: CGFloat?
+    @State private var actionHeight: CGFloat = 68
+
+    private var requestedHeight: CGFloat {
+        // The host may constrain the scroll view. Measure its contents independently.
+        if state.shelf != nil { return 680 }
+        return (contentHeight ?? 304) + actionHeight + 36 // two insets and one gap
+    }
     @State private var writing = false
     @State private var naming = false
     @State private var newName = ""
@@ -496,76 +594,91 @@ struct ShareCard: View {
     // Finding a collection: the keyboard takes half the sheet, so the save card, Review and Done step aside.
     @FocusState private var searching: Bool
 
-    // iOS presents a share extension as a full-height sheet, so the whole sheet is the table: the save
-    // drawn as its object, and under the thumb the two libraries it can live in (Collections and
-    // Lifestyle). Tap one to look through its groups and tap a group to put it there; Review is always
-    // one tap away for when you're not sure.
     var body: some View {
         @Bindable var state = state
         ZStack {
-            // The page's plain colour, not the app's moving table (TableBackground): that one is redrawn 24
-            // times a second into full-screen buffers, tens of MB on a phone, and with the shared code loaded
-            // it left a save so little room that iOS sometimes stopped the sheet as it saved. OrbitLines
-            // (still, drawn once) carries the look here.
             t.table.ignoresSafeArea()
-            OrbitLines()
-            VStack(alignment: .leading, spacing: 16) {
-                status
-                if let save = state.save {
-                    // Accessibility text sizes: the save as its small card, so the three choices and Done fit.
-                    if state.shelf == nil && !typeSize.isAccessibilitySize {
-                        Spacer(minLength: 4)
-                        SaveObject(save)
-                            .frame(maxWidth: 210)
-                            .frame(maxWidth: .infinity)
-                            // Set down a touch askew, like the card in Chrome's popup.
-                            .rotationEffect(.degrees(appeared || reduce ? -2 : -8))
-                            .scaleEffect(appeared || reduce ? 1 : 0.85)
-                            .opacity(appeared ? 1 : 0)
-                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
-                        Spacer(minLength: 12)
-                    } else if !searching {
-                        compact(save).transition(.opacity)
+            VStack(alignment: .leading, spacing: 12) {
+                if let shelf = state.shelf, !noteFocused {
+                    if !searching && !typeSize.isAccessibilitySize {
+                        status
+                        if let save = state.save { compact(save) }
                     }
-                } else if case .saving = state.phase {
-                    Spacer()
-                    ProgressView().frame(maxWidth: .infinity)
-                    Spacer()
+                    groups(shelf)
                 } else {
-                    Spacer()
-                }
-                if case .saved = state.phase, state.ready {
-                    Group {
-                        if let shelf = state.shelf { groups(shelf) } else { libraries }
+                    // The scroll view grows only to its contents. Large text, a small
+                    // host or the keyboard can still compress it above the actions.
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            status
+                            if !noteFocused {
+                                switch state.phase {
+                                case .saving, .saved:
+                                    compact(state.save)
+                                    if let note = state.readingNote, state.ready {
+                                        Label(note, systemImage: "info.circle")
+                                            .font(.footnote).foregroundStyle(t.inkMuted)
+                                    }
+                                    if state.ready && !state.picks.isEmpty && state.destination == ShareState.review {
+                                        picksStack
+                                    } else {
+                                        destinationRows.disabled(!state.ready).opacity(state.ready ? 1 : 0.55)
+                                    }
+                                case .duplicate:
+                                    if let save = state.save { compact(save) }
+                                case .failed:
+                                    PrimarySlab("Try again", symbol: "arrow.clockwise") { state.retry() }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 2).padding(.vertical, 2)
+                        .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { contentHeight = $0 }
                     }
-                    .transition(reduce ? .opacity : .asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity),
-                                                                 removal: .move(edge: .leading).combined(with: .opacity)))
+                    .scrollBounceBehavior(.basedOnSize)
+                    .scrollDismissesKeyboard(.immediately)
+                    .frame(maxHeight: contentHeight)
                 }
                 if writing {
                     TextField("Add a note", text: $state.note, axis: .vertical)
                         .focused($noteFocused)
+                        .lineLimit(1...4)
                         .font(KSFont.note)
                         .padding(12).ksSurface(radius: min(t.radius, 12), scale: 0)
                 }
-                if !searching { HStack(spacing: 10) {
-                    if case .saved = state.phase, !writing {
-                        secondary("Add a note", "square.and.pencil") {
-                            state.touched = true
-                            writing = true
-                            noteFocused = true
+                if !searching {
+                    let buttons = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 10))
+                    buttons {
+                        if !writing && canWrite {
+                            secondary("Add a note", "square.and.pencil") {
+                                writing = true
+                                noteFocused = true
+                            }
+                        }
+                        // Done is always there, so the sheet can always be closed; tapped while it is still
+                        // saving, the save finishes after the sheet has gone.
+                        if case .failed = state.phase {
+                            Button("Close") { state.done() }.frame(maxWidth: .infinity, minHeight: 44)
+                        } else {
+                            PrimarySlab("Done", symbol: "checkmark") { state.done() }
                         }
                     }
-                    PrimarySlab("Done", symbol: "checkmark") { state.done() }
-                } }
+                    .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { actionHeight = $0 }
+                }
             }
-            .padding(.horizontal, 20).padding(.top, 20).padding(.bottom, 12)
+            .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 12)
             .animation(KSMotion.or(KSMotion.sheet, reduce: reduce), value: state.shelf)
             .animation(KSMotion.or(KSMotion.settle, reduce: reduce), value: state.destination)
             .animation(KSMotion.or(KSMotion.settle, reduce: reduce), value: searching)
         }
-        .simultaneousGesture(TapGesture().onEnded { state.touched = true })
-        .onAppear { withAnimation(KSMotion.or(KSMotion.lift, reduce: reduce).delay(0.05)) { appeared = true } }
+        .disabled(state.filing || state.closing)
+        .alert("Couldn’t finish", isPresented: Binding(get: { state.errorMessage != nil }, set: { if !$0 { state.errorMessage = nil } })) {
+            Button("OK") { state.errorMessage = nil }
+        } message: { Text(state.errorMessage ?? "") }
         .onChange(of: state.shelf) { query = "" }
+        .onChange(of: state.destination) { expanded = false }
+        .onChange(of: requestedHeight) { _, height in
+            if !writing && !searching { state.requestHeight(height) }
+        }
         .alert("New collection", isPresented: $naming) {
             TextField("Name", text: $newName)
             Button("Cancel", role: .cancel) { newName = "" }
@@ -574,16 +687,49 @@ struct ShareCard: View {
         } message: { Text("It goes straight in.") }
     }
 
+    private var canWrite: Bool {
+        switch state.phase {
+        case .saving, .saved: true
+        case .failed, .duplicate: false
+        }
+    }
+
     @ViewBuilder private var status: some View {
         HStack(spacing: 8) {
             switch state.phase {
             case .saving:
-                ProgressView().controlSize(.small)
-                Text("Saving").font(.subheadline.weight(.semibold)).foregroundStyle(t.ink)
+                HStack(spacing: 8) {
+                    if showProgress {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                        Text(state.canSkip ? "Reading details…" : "Saving…")
+                            .font(.headline).foregroundStyle(t.ink)
+                        if state.canSkip {
+                            Spacer(minLength: 0)
+                            Button("Save now") { state.skipRead() }
+                                .font(.subheadline.weight(.semibold)).foregroundStyle(t.accent)
+                                .frame(minHeight: 44)
+                                .accessibilityHint("Saves without waiting for more details.")
+                        }
+                    } else {
+                        Label("Internet Binder", systemImage: "books.vertical")
+                            .font(.headline).foregroundStyle(t.ink)
+                    }
+                }
+                .task(id: state.running) {
+                    showProgress = false
+                    try? await Task.sleep(for: .milliseconds(450))
+                    guard !Task.isCancelled, case .saving = state.phase else { return }
+                    showProgress = true
+                }
             case .saved:
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(KindStyle("recipe").color)
-                Text("Saved").font(.subheadline.weight(.semibold)).foregroundStyle(t.ink)
-                if state.save?.isFinishing == true { Text("· finishing details").font(.subheadline).foregroundStyle(t.inkMuted) }
+                if state.filing {
+                    ProgressView().controlSize(.small)
+                    Text("Moving save").font(.headline).foregroundStyle(t.ink)
+                } else {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(KindStyle("recipe").color)
+                    Text(state.destinationLabel.isEmpty ? "Saved" : "Saved to \(state.destinationLabel)")
+                        .font(KSFont.name(.title3)).foregroundStyle(t.ink).lineLimit(2).accessibilityAddTraits(.isHeader)
+                }
             case .duplicate:
                 Image(systemName: "bookmark.fill").foregroundStyle(t.accent)
                 Text("Already saved in \(state.destinationLabel)").font(.subheadline.weight(.semibold)).foregroundStyle(t.ink)
@@ -592,58 +738,102 @@ struct ShareCard: View {
                 Text(message).font(.subheadline).foregroundStyle(t.ink)
             }
             Spacer()
-            if case .saved = state.phase {
+            if case .saved = state.phase, state.ready {
                 Button("Undo") { state.undo() }
                     .font(.subheadline.weight(.semibold)).foregroundStyle(t.accent)
                     .frame(minWidth: 44, minHeight: 44)
             }
         }
-        .frame(minHeight: 30)
+        .frame(minHeight: 44)
     }
 
-    /// While looking through a library: the save as a small card, so the groups get the room.
-    private func compact(_ save: Save) -> some View {
+    private func compact(_ save: Save?) -> some View {
         HStack(spacing: 12) {
-            SaveImage(save, symbolSize: 18).frame(width: 52, height: 52).clipShape(RoundedRectangle(cornerRadius: 3))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(save.title).font(KSFont.name(.headline)).foregroundStyle(t.ink).lineLimit(2)
-                HStack(spacing: 5) {
-                    Image(systemName: icon(state.destination)).imageScale(.small)
-                    Text("In \(state.destinationLabel)").contentTransition(.opacity)
+            if !typeSize.isAccessibilitySize {
+                let width: CGFloat = state.shelf == nil ? 70 : 48
+                Group {
+                    if let save {
+                        SaveImage(save, symbolSize: 24)
+                    } else {
+                        Image(systemName: "link").foregroundStyle(t.inkMuted)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity).background(t.well)
+                    }
                 }
-                .font(.subheadline.weight(.medium)).foregroundStyle(tint(state.destination))
+                .frame(width: width, height: width)
+                .clipShape(RoundedRectangle(cornerRadius: min(t.radius, 12))).accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(save?.host ?? state.previewHost ?? "Shared item")
+                    .font(.caption.weight(.semibold)).foregroundStyle(t.inkMuted).lineLimit(1)
+                Text(save?.title ?? state.previewTitle ?? "Shared content")
+                    .font(KSFont.name(.headline)).foregroundStyle(t.ink)
+                    .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                    .redacted(reason: save == nil && state.previewTitle == nil ? .placeholder : [])
+                if let fact = save?.fact, !fact.isEmpty {
+                    Text(fact).font(.footnote).foregroundStyle(t.inkMuted).lineLimit(2)
+                }
+                if save?.isFinishing == true { Text("Finishing details…").font(.caption).foregroundStyle(t.inkMuted) }
             }
             Spacer(minLength: 0)
         }
-        .padding(10).ksSurface()
+        .accessibilityElement(children: .combine)
     }
 
-    private func icon(_ value: String?) -> String {
-        if value == ShareState.review { return "tray" }
-        if let d = state.destinations.first(where: { $0.value == value }), let k = d.kind { return KindStyle(k).symbol }
-        return "bag"
-    }
-
-    private func tint(_ value: String?) -> Color {
-        if value == ShareState.review { return t.accent }
-        if let d = state.destinations.first(where: { $0.value == value }), let k = d.kind { return KindStyle(k).color }
-        return KindStyle("product").color
-    }
-
-    // MARK: the two libraries
-
-    @ViewBuilder private var libraries: some View {
-        if typeSize.isAccessibilitySize {
-            // One card per row, scrolling above Done, so nothing is pushed off the sheet.
-            ScrollView { librariesStack.padding(.horizontal, 2).padding(.bottom, 8) }
-                .scrollBounceBehavior(.basedOnSize)
-        } else {
-            librariesStack
+    private var destinationRows: some View {
+        let review = state.destination == ShareState.review
+        return VStack(spacing: 0) {
+            if expanded || review {
+                if !review {
+                    row("Change destination", "arrow.up.arrow.down", detail: "Hide", accessory: "chevron.up") { expanded = false }
+                    Divider()
+                }
+                row("Lifestyle", "square.grid.2x2", detail: state.shelfNow == .lifestyle ? state.destinationLabel : nil) {
+                    state.open(.lifestyle)
+                }
+                Divider()
+                row("Collections", "folder", detail: state.shelfNow == .collections ? state.destinationLabel : nil) {
+                    state.open(.collections)
+                }
+            } else {
+                row("Change destination", "arrow.left.arrow.right",
+                    detail: state.shelfNow.map { $0 == .lifestyle ? "Lifestyle" : "Collections" },
+                    accessory: "chevron.down") { expanded = true }
+            }
+            Divider()
+            row(review ? "Waiting in Review" : "Move to Review", "tray", accessory: review ? "checkmark" : nil) {
+                state.toReview()
+            }
+            .accessibilityLabel("Review")
+            .accessibilityAddTraits(review ? .isSelected : [])
         }
+        .padding(.horizontal, 14).ksSurface()
     }
 
-    @ViewBuilder private var librariesStack: some View {
-        if state.picks.isEmpty { cardsStack } else { picksStack }
+    private func row(_ title: String, _ symbol: String, detail: String? = nil,
+                     accessory: String? = "chevron.right", action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol).foregroundStyle(t.accent).frame(width: 22)
+                let labels = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+                    : AnyLayout(HStackLayout(spacing: 6))
+                labels {
+                    Text(title).font(.body.weight(.medium)).foregroundStyle(t.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
+                    if let detail {
+                        Text(detail).font(.subheadline).foregroundStyle(t.inkMuted).lineLimit(2)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if let accessory {
+                    Image(systemName: accessory).font(.footnote.weight(.semibold)).foregroundStyle(t.inkMuted)
+                }
+            }
+            .multilineTextAlignment(.leading).padding(.vertical, 6).frame(minHeight: 54).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(Text(detail ?? ""))
     }
 
     // MARK: not sure: the three likeliest homes
@@ -655,18 +845,12 @@ struct ShareCard: View {
         let large = typeSize.isAccessibilitySize
         return VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("Where does it live?").font(KSFont.name(.title3)).foregroundStyle(t.ink).accessibilityAddTraits(.isHeader)
-                Group {
-                    if waiting {
-                        Text("Not sure about this one. ").foregroundStyle(t.inkMuted)
-                        + Text(state.picksSorted ? "Tap where it goes." : state.shelfPreview.recent.isEmpty ? "Your most used:" : "Used lately:").foregroundStyle(t.ink).fontWeight(.semibold)
-                    } else {
-                        Text("It's in ").foregroundStyle(t.inkMuted)
-                        + Text(state.destinationLabel).foregroundStyle(tint(state.destination)).fontWeight(.semibold)
-                    }
+                Text(state.picksSorted ? "Suggested destinations" : state.shelfPreview.recent.isEmpty ? "Frequently used" : "Recently used")
+                    .font(KSFont.name(.title3)).foregroundStyle(t.ink).accessibilityAddTraits(.isHeader)
+                if waiting {
+                    Text("Choose a destination or keep it in Review.")
+                        .font(.subheadline).foregroundStyle(t.inkMuted)
                 }
-                .font(.subheadline)
-                .contentTransition(.opacity)
             }
             let tiles = large ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(alignment: .top, spacing: 10))
             tiles {
@@ -757,76 +941,6 @@ struct ShareCard: View {
         .accessibilityElement(children: .ignore)
     }
 
-    // MARK: sure: the two libraries
-
-    private var cardsStack: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Where does it live?").font(KSFont.name(.title3)).foregroundStyle(t.ink).accessibilityAddTraits(.isHeader)
-                (Text(state.destination == ShareState.review ? "For now it's waiting in " : "Internet Binder put it in ").foregroundStyle(t.inkMuted)
-                 + Text(state.destinationLabel).foregroundStyle(tint(state.destination)).fontWeight(.semibold))
-                    .font(.subheadline)
-                    .contentTransition(.opacity)
-            }
-            let rows = typeSize.isAccessibilitySize
-            let stack = rows ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 12))
-            stack {
-                libraryCard(.collections, "Collections", "Your saves, sorted", symbol: "bag", tint: KindStyle("product").color, row: rows)
-                libraryCard(.lifestyle, "Lifestyle", "Recipes, places & more", symbol: "sparkles", tint: KindStyle("recipe").color, row: rows)
-            }
-            reviewCard
-        }
-    }
-
-    private func libraryCard(_ shelf: ShareState.Shelf, _ title: String, _ caption: String, symbol: String, tint: Color, row: Bool = false) -> some View {
-        let here = state.shelfNow == shelf
-        let count = state.groups(shelf).count
-        let words = VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(KSFont.name(.title3)).foregroundStyle(t.ink)
-            Text(here ? state.destinationLabel : caption).font(.footnote).foregroundStyle(here ? tint : t.inkMuted).lineLimit(row ? 3 : 1)
-        }
-        let tally = HStack(spacing: 4) {
-            Text(shelf == .lifestyle ? (count == 1 ? "1 kind" : "\(count) kinds") : (count == 1 ? "1 collection" : "\(count) collections"))
-            Image(systemName: "chevron.right").imageScale(.small)
-        }
-        .font(.caption.weight(.medium)).foregroundStyle(t.inkMuted)
-        let check = Image(systemName: "checkmark.circle.fill").font(.title3).foregroundStyle(tint)
-            .transition(.scale.combined(with: .opacity))
-        return Button { state.open(shelf) } label: {
-            Group {
-                if row {
-                    // Large text: a row like the Review card, the words taking the width.
-                    HStack(alignment: .top, spacing: 14) {
-                        VStack(alignment: .leading, spacing: 8) { words; tally }
-                        Spacer(minLength: 0)
-                        if here { check }
-                    }
-                } else {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .top) {
-                            CoverFan(state.members(shelf), symbol: symbol, tint: tint, size: 58)
-                            Spacer(minLength: 0)
-                            if here { check }
-                        }
-                        words
-                        tally
-                    }
-                }
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-            .fixedSize(horizontal: false, vertical: true)
-            .ksSurface(stroke: here ? t.ink : nil)
-            .overlay { if here && t.outline == 0 { RoundedRectangle(cornerRadius: t.radius, style: .continuous).strokeBorder(t.ink, lineWidth: 2) } }
-        }
-        .buttonStyle(PressStyle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(here ? "It's in \(state.destinationLabel)" : caption)
-        .accessibilityHint("Shows its groups.")
-        .accessibilityAddTraits(here ? [.isButton, .isSelected] : .isButton)
-    }
-
     /// Always there: not sure yet, so it waits in Review.
     private var reviewRow: some View {
         let here = state.destination == ShareState.review
@@ -835,7 +949,7 @@ struct ShareCard: View {
                 Image(systemName: here ? "tray.full.fill" : "tray").font(.body.weight(.medium)).foregroundStyle(t.accent)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(here ? "Waiting in Review" : "Not sure? Put it in Review").font(.subheadline.weight(.semibold)).foregroundStyle(t.ink)
-                    Text("Internet Binder suggests a home for it later.").font(.caption).foregroundStyle(t.inkMuted)
+                    Text("Choose a destination later.").font(.caption).foregroundStyle(t.inkMuted)
                 }
                 Spacer(minLength: 0)
                 if here { Image(systemName: "checkmark").font(.subheadline.weight(.bold)).foregroundStyle(t.accent) }
@@ -934,42 +1048,6 @@ struct ShareCard: View {
         }
     }
 
-    // MARK: Review
-
-    /// Not sure yet: Review as a third card, drawn like the two libraries, with a fan of what's already
-    /// waiting there. One tap files it; Internet Binder suggests a home for it later.
-    private var reviewCard: some View {
-        let here = state.destination == ShareState.review
-        let n = state.waiting.count
-        let others = n == 0 ? "Waiting here" : (n == 1 ? "Waiting here with 1 other" : "Waiting here with \(n) others")
-        let caption = here ? others : (n == 0 ? "Internet Binder suggests a home later" : "\(n) waiting · Internet Binder suggests a home later")
-        return Button { state.toReview() } label: {
-            HStack(alignment: typeSize.isAccessibilitySize ? .top : .center, spacing: 14) {
-                if !typeSize.isAccessibilitySize { CoverFan(state.waiting.saves, symbol: "tray", tint: t.accent, size: 46) }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Review").font(KSFont.name(.title3)).foregroundStyle(t.ink)
-                    Text(caption).font(.footnote).foregroundStyle(here ? t.ink : t.inkMuted).lineLimit(typeSize.isAccessibilitySize ? 4 : 2)
-                }
-                Spacer(minLength: 0)
-                if here {
-                    Image(systemName: "checkmark.circle.fill").font(.title3).foregroundStyle(t.accent)
-                        .transition(.scale.combined(with: .opacity))
-                }
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .ksSurface(stroke: here ? t.ink : nil)
-            .overlay { if here && t.outline == 0 { RoundedRectangle(cornerRadius: t.radius, style: .continuous).strokeBorder(t.ink, lineWidth: 2) } }
-        }
-        .buttonStyle(PressStyle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Review")
-        .accessibilityValue(here ? "It's in Review. \(others)" : caption)
-        .accessibilityHint("Puts it here until you pick a home.")
-        .accessibilityAddTraits(here ? [.isButton, .isSelected] : .isButton)
-    }
-
     private func secondary(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: symbol).font(.subheadline.weight(.medium)).foregroundStyle(t.ink)
@@ -977,50 +1055,5 @@ struct ShareCard: View {
                 .ksSurface(radius: t.controlRadius.isInfinite ? 24 : t.controlRadius, scale: 0.75)
         }
         .buttonStyle(PressStyle())
-    }
-}
-
-/// The page behind Chrome's save popup (looks.css), in every look: faint orbit rings around a point low
-/// on the right, and a few stars that thin out toward the top. Still and drawn in one pass, no images
-/// (an extension has little memory); nothing for VoiceOver; plain with Increase Contrast.
-private struct OrbitLines: View {
-    @Environment(\.ks) private var t
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    var body: some View {
-        if contrast != .increased {
-            Canvas { ctx, size in
-                let w = size.width, h = size.height
-                // Rings 140 pt apart, one point wide, in the ink at 5%: wider than tall, as the popup's are.
-                let centre = CGPoint(x: w * 0.78, y: h * 0.78), squash = (0.7 * h) / (1.2 * w)
-                var rings = Path()
-                var rx: CGFloat = 140
-                while rx < (w + h) * 2 {
-                    rings.addEllipse(in: CGRect(x: centre.x - rx, y: centre.y - rx * squash, width: rx * 2, height: rx * 2 * squash))
-                    rx += 140
-                }
-                ctx.stroke(rings, with: .color(t.ink.opacity(0.05)), lineWidth: 1)
-                // Two grids of dots, out of step with each other, fading in down the sheet.
-                let dark = scheme == .dark
-                for (step, start, r, color) in [(CGSize(width: 173, height: 151), CGPoint(x: 86, y: 75), 0.8, dark ? Color.white.opacity(0.55) : t.ink.opacity(0.3)),
-                                                (CGSize(width: 229, height: 197), CGPoint(x: 175, y: 187), 0.9, t.detail.opacity(0.5))] {
-                    var y = start.y
-                    while y < h {
-                        let fade = min(1, max(0, (y / h - 0.15) / 0.55))
-                        var dots = Path(), x = start.x
-                        while x < w {
-                            dots.addEllipse(in: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2))
-                            x += step.width
-                        }
-                        ctx.fill(dots, with: .color(color.opacity(fade)))
-                        y += step.height
-                    }
-                }
-            }
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
     }
 }

@@ -58,7 +58,7 @@ struct HomeScreen: View {
                         }
                     }
                     if model.reviewCount > 0 { reviewBanner }
-                    if showAppleNote { appleNote }
+                    if model.loaded && !model.index.lifestyle.isEmpty { destinations }
                     FinishFixingButton()
                         .font(.subheadline.weight(.semibold)).foregroundStyle(t.ink)
                     if model.aiReady && !model.aiBacklog.isEmpty {
@@ -87,6 +87,7 @@ struct HomeScreen: View {
                             .reorderable(section, in: $sectionOrder, dragging: $dragging, reduce: reduce) { SavedOrder.set(HomeSections.key, $0) }
                         }
                     }
+                    if showAppleNote { appleNote }
                     if !collectedSaves.isEmpty { WishListLink() }
                     if let save = comeBackTo { comeBack(save).padding(.top, 6) }
                 }
@@ -253,6 +254,37 @@ struct HomeScreen: View {
         .buttonStyle(PressStyle())
     }
 
+    private var destinations: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 10) {
+                ForEach(KindStyle.lifestyle, id: \.self) { kind in
+                    let total = model.index.kind(kind).count
+                    if total > 0 {
+                        let style = KindStyle(kind)
+                        NavigationLink(value: Route.kind(kind)) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Image(systemName: style.symbol).foregroundStyle(t.kind(kind))
+                                    Spacer()
+                                    Text("\(total)").font(.caption.monospacedDigit()).foregroundStyle(t.ink)
+                                }
+                                Text(style.plural).font(.subheadline.weight(.semibold))
+                            }
+                            .foregroundStyle(t.ink)
+                            .padding(12).frame(minWidth: 108, alignment: .leading)
+                            .ksSurface(t.kindSoft(kind), stroke: .clear)
+                        }
+                        .buttonStyle(PressStyle())
+                        .accessibilityLabel("\(style.plural), \(count(total, "save"))")
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+        }
+        .scrollIndicators(.hidden)
+        .padding(.horizontal, -20)
+    }
+
     private var recent: some View {
         VStack(alignment: .leading, spacing: 6) {
             section("Recent")
@@ -295,6 +327,7 @@ struct HomeScreen: View {
 /// "Internet Binder" in the appearance's display face, with its line under it. Nocturne lights the
 /// second word in amber.
 struct Wordmark: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.ks) private var t
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -306,6 +339,7 @@ struct Wordmark: View {
                 }
             }
             .font(KSFont.display())
+            .lineLimit(typeSize.isAccessibilitySize ? nil : 1).minimumScaleFactor(0.75)
             .foregroundStyle(t.ink)
             .accessibilityAddTraits(.isHeader)
             .accessibilityLabel("Internet Binder")
