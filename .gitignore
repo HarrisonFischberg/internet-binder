@@ -26,3 +26,12 @@ store/ios/raw/
 # App Review phone number: kept out of git on purpose (release/README.md).
 store/ios/metadata/review_information/phone_number.txt
 store/mac/metadata/review_information/phone_number.txt
+
+# Keep design tokens, generators, release notes and the final store listings.
+/replica/design/screens/
+/replica/m3/appstore/
+/replica/m3/prototypes/*.png
+/replica/release/app-store-screenshots/
+/replica/release/store-screenshots/
+/replica/smoke/reports/
+/store/**/raw/
