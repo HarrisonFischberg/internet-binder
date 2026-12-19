@@ -53,19 +53,34 @@ function scoreTerms(fields, terms) {
 // Damerau–Levenshtein distance, stopping early past `max`.
 export function editDistance(a, b, max = 2) {
   if (Math.abs(a.length - b.length) > max) return max + 1;
-  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
-  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  if (!a.length || !b.length) return a.length + b.length;
+  // Only cells within max of the diagonal can lead to a match. Keep the last
+  // two rows for adjacent swaps, fencing off stale cells as the band moves.
+  const limit = max + 1;
+  let older = new Array(b.length + 1);
+  let prev = new Array(b.length + 1);
+  let row = new Array(b.length + 1);
+  for (let j = 0; j <= Math.min(b.length, max); j++) prev[j] = j;
   for (let i = 1; i <= a.length; i++) {
-    let rowMin = Infinity;
-    for (let j = 1; j <= b.length; j++) {
+    const start = Math.max(1, i - max);
+    const end = Math.min(b.length, i + max);
+    row[start - 1] = start === 1 ? i : limit;
+    if (i + max <= b.length) prev[end] = limit;
+    let rowMin = limit;
+    for (let j = start; j <= end; j++) {
       const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
-      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
-      rowMin = Math.min(rowMin, d[i][j]);
+      let d = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d = Math.min(d, older[j - 2] + 1);
+      row[j] = d;
+      rowMin = Math.min(rowMin, d);
     }
-    if (rowMin > max) return max + 1;
+    if (rowMin > max) return limit;
+    const spare = older;
+    older = prev;
+    prev = row;
+    row = spare;
   }
-  return d[a.length][b.length];
+  return Math.min(prev[b.length], limit);
 }
 
 // When nothing matches: the same query with each unknown word swapped for the closest word in the
@@ -123,6 +138,8 @@ export function searchItems(items, query, nameOf = () => '', cache = null) {
     .sort((a, b) => b.score - a.score || (a.item.createdAt < b.item.createdAt ? 1 : -1));
   let results = run(terms);
   if (results.length) return { results, query, corrected: false };
+  // Short terms never get corrected. Avoid tokenizing the library on early keystrokes.
+  if (terms.every((t) => t.length < 4)) return { results, query, corrected: false };
   const fixed = correctQuery(query, fields, entries.map((e) => (e.words ||= vocabOf(e.fields))));
   if (fixed) {
     results = run(words(fixed));

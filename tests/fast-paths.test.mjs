@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { matchKeyword, normalizeText } from '../keepsake/src/shared/categorizer.js';
 import { DEFAULT_TAXONOMY } from '../keepsake/src/shared/taxonomy.js';
 import { guessTopics, hasTopic, TOPICS } from '../keepsake/src/shared/topics.js';
-import { searchItems } from '../keepsake/src/shared/search.js';
+import { editDistance, searchItems } from '../keepsake/src/shared/search.js';
 import { createStore, memoryBackend, memoryRecordBackend, makeItem } from '../keepsake/src/shared/storage.js';
 import { undoWishStamps, wishStampToUndo } from '../keepsake/src/shared/wishlist.js';
 
@@ -138,4 +138,31 @@ test('search skips library preparation when there are no searchable terms', () =
     const result = searchItems(items, query, () => assert.fail('unexpected collection lookup'));
     assert.deepEqual(result, { results: [], query, corrected: false });
   }
+});
+
+test('bounded typo distance agrees with the full matrix across band edges and swaps', () => {
+  function full(a, b) {
+    const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+    for (let j = 1; j <= b.length; j++) d[0][j] = j;
+    for (let i = 1; i <= a.length; i++) {
+      for (let j = 1; j <= b.length; j++) {
+        d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + Number(a[i - 1] !== b[j - 1]));
+        if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+      }
+    }
+    return d[a.length][b.length];
+  }
+  const samples = Array.from({ length: 127 }, (_, n) => (n + 1).toString(2).slice(1));
+  for (const a of samples) for (const b of samples) {
+    const distance = full(a, b);
+    for (const max of [0, 1, 2]) assert.equal(editDistance(a, b, max), Math.min(distance, max + 1), [a, b, max].join('/'));
+  }
+});
+
+test('short missed searches defer vocabulary until a word can be corrected', () => {
+  const item = { title: 'coffee' };
+  const cache = new WeakMap();
+  assert.deepEqual(searchItems([item], 'zzz xyz', undefined, cache).results, []);
+  assert.equal(cache.get(item).words, null);
+  assert.equal(searchItems([item], 'cofee', undefined, cache).query, 'coffee');
 });
