@@ -203,7 +203,7 @@ struct SwipeCover: ViewModifier {
     @Environment(LibraryModel.self) private var model
     func body(content: Content) -> some View {
         content.fullScreenCover(isPresented: Binding(get: { model.swipe != nil }, set: { if !$0 { model.swipe = nil } })) {
-            SwipeScreen().environment(\.ksTableFrame, nil)
+            SwipeScreen().environment(\.ksTableFrame, nil).modifier(WorkCover(host: .swipe))
         }
     }
 }
@@ -339,7 +339,13 @@ struct SwipeScreen: View {
         }
         .tint(t.ink)
         // The app's own toast sits under this cover: "Updated from …" with Undo shows here.
-        .overlay(alignment: .bottom) { ToastView().padding(.horizontal, 16).padding(.bottom, 148) }
+        .overlay(alignment: .bottom) {
+            VStack(spacing: 10) {
+                AIRunBar()
+                ToastView()
+            }
+            .padding(.horizontal, 16).padding(.bottom, 148)
+        }
         .sheet(isPresented: Binding(get: { session.linking && top != nil }, set: { on in
             model.swipe?.linking = on
             if !on { model.swipe?.draft = "" }

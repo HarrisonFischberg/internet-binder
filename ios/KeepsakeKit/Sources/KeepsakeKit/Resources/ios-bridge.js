@@ -480,9 +480,9 @@
     },
     // One place for Find on the map (fill.js mapPlace), on the device's AI (your key only stands in when
     // Apple Intelligence isn't there), at OpenStreetMap's pace across the whole run.
-    async mapPlace(id) {
+    async mapPlace(id, review = false) {
       mapDeps ||= { ...fillDeps(), deviceOnly: true };
-      const r = await K.fill.mapPlace(store, id, mapDeps);
+      const r = await K.fill.mapPlace(store, id, review ? { ...mapDeps, deviceOnly: false, review: true } : mapDeps);
       if (!r) return { outcome: 'unclear', title: '' };
       const raw = await store.backend.get(['keepsake_ios_map_tried']);
       const tried = raw.keepsake_ios_map_tried || {};
@@ -555,7 +555,7 @@
     // fields stay.
     // deviceOnly: readOnDevice's own run, which never uses your key. auto: that run is the sweep on each
     // open, not your tap, so it picks collections only with AI files new saves on (filing.js autoFiles).
-    async fixWithAI(ids, { deviceOnly = false, auto = false } = {}) {
+    async fixWithAI(ids, { deviceOnly = false, auto = false, mapPlaces = false } = {}) {
       const settings = await store.getSettings();
       const files = !auto || K.filing.autoFiles(settings);
       const key = K.provider.keyFor(settings, await store.getSecret('aiApiKey'), { deviceOnly });
@@ -580,6 +580,19 @@
         if (r && K.kinds.hasOwnView(r.kind)) {
           report.checked++;
           if (r.changed) changed.add(it.id);
+          // Share the map lookup throttle across chunks and keep verified pins in this run's Undo.
+          if (mapPlaces && r.kind === 'place' && settings.lookups?.places) {
+            const place = await store.getItem(it.id);
+            if (place && place.details?.lat == null) {
+              mapDeps ||= { ...fillDeps(), deviceOnly: true };
+              try {
+                const pin = await K.placeResolve.resolvePlaceSave(store, it.id, { ...mapDeps, deviceOnly, runId });
+                if (pin?.changed) changed.add(it.id);
+              } catch {
+                // Keep the classification. Places can retry an unavailable lookup later.
+              }
+            }
+          }
           if (r.moved) report.filed.push({ id: it.id, collection: K.kinds.kindInfo(r.kind).plural });
         } else if (K.kinds.kindOf((await store.getItem(it.id)) || it) !== 'product') {
           // A post or link: which of your collections it's about, with the words of the save that show it,

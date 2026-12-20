@@ -26,6 +26,79 @@ final class SaveFlowTests: XCTestCase {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
     }
 
+    func testPlacesReviewFixesWholeQueue() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment["KEEPSAKE_DB"] = "uitest-\(UUID().uuidString)"
+        app.launchArguments += ["-simulatePlaceLookup", "YES", "-ks.appleAIStatus", "unsupported"]
+        app.launchArguments += ["-importOnLaunch", fixture.replacingOccurrences(of: "chrome-export.json", with: "place-choices-export.json"), "-ksMode", "dark"]
+        app.launch()
+        tab(app, "Places")
+        let review = card(app, "Review ")
+        XCTAssertTrue(review.waitForExistence(timeout: 5))
+        review.tap()
+        let fix = app.buttons["fixPlacesReview"]
+        XCTAssertTrue(fix.waitForExistence(timeout: 5))
+        XCTAssertEqual(fix.label, "Fix with AI")
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.lifetime = .keepAlways
+        add(shot)
+        fix.tap()
+        XCTAssertTrue(app.buttons["Turn on OpenStreetMap and continue"].waitForExistence(timeout: 5))
+        // Apple Intelligence may finish one of the imported places while this screen opens.
+        let count = try XCTUnwrap(Int(review.label.split(separator: " ").last ?? ""))
+        let question = count == 1 ? "Fix 1 place in Review?" : "Fix all \(count) places in Review?"
+        XCTAssertTrue(app.staticTexts[question].exists)
+        app.buttons["Turn on OpenStreetMap and continue"].tap()
+        let background = app.buttons["workInBackground"]
+        XCTAssertTrue(background.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["aiRunBar"].exists)
+        background.tap()
+        let bar = app.buttons["aiRunBar"]
+        XCTAssertTrue(bar.waitForExistence(timeout: 5))
+        bar.tap()
+        XCTAssertTrue(background.waitForExistence(timeout: 5))
+    }
+
+    func testScrollPlacesReviewFromCard() throws {
+        let source = URL(fileURLWithPath: fixture).deletingLastPathComponent().appendingPathComponent("place-choices-export.json")
+        var data = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: source)) as? [String: Any])
+        let items = try XCTUnwrap(data["items"] as? [String: [String: Any]])
+        let sample = try XCTUnwrap(items.values.first { $0["placeChoices"] != nil })
+        var places = [String: [String: Any]]()
+        for n in 1...12 {
+            let id = UUID().uuidString
+            var item = sample
+            item["id"] = id
+            let key = "instagram.com/p/ShopPizza\(n)"
+            item["urlKey"] = key
+            for field in ["url", "sourceUrl", "canonicalUrl"] { item[field] = "https://www.\(key)/" }
+            item["title"] = "Pizza Shop \(n)"
+            places[id] = item
+        }
+        data["items"] = places
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try JSONSerialization.data(withJSONObject: data).write(to: file)
+        let app = XCUIApplication()
+        app.launchEnvironment["KEEPSAKE_DB"] = "uitest-\(UUID())"
+        app.launchArguments += ["-importOnLaunch", file.path, "-ks.appleAIStatus", "unsupported"]
+        app.launch()
+        tab(app, "Places")
+        let review = card(app, "Review ")
+        XCTAssertTrue(review.waitForExistence(timeout: 6))
+        review.tap()
+        let cards = app.buttons.matching(identifier: "placeReviewCard")
+        XCTAssertTrue(cards.element(boundBy: 1).waitForExistence(timeout: 5))
+        let second = cards.element(boundBy: 1)
+        let start = second.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.5))
+        let y = second.frame.midY
+        start.press(forDuration: 0.15, thenDragTo: start.withOffset(CGVector(dx: -14, dy: -205)), withVelocity: 320, thenHoldForDuration: 0.2)
+        XCTAssertTrue(app.buttons["fixPlacesReview"].isHittable)
+        XCTAssertLessThan(second.frame.midY, y - 100)
+        second.tap()
+        XCTAssertTrue(app.staticTexts["Which place is it?"].waitForExistence(timeout: 5))
+    }
+
     func testOpenAPlaceAndStampIt() {
         let app = launch(seeded: true)
         tab(app, "Library")

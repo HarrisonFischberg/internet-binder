@@ -131,6 +131,57 @@ struct KindScreen: View {
     }
 }
 
+/// Both Review entry points act on the whole queue, even with a Library filter active.
+struct ReviewFixButton: View {
+    @Environment(LibraryModel.self) private var model
+    @Environment(\.ks) private var t
+    @State private var confirming = false
+    @State private var lookupsOn = false
+
+    var body: some View {
+        let saves = model.index.review
+        if !saves.isEmpty {
+            Button {
+                guard model.aiReady else {
+                    model.show("Turn on Apple Intelligence or set up Optional AI in Settings.")
+                    return
+                }
+                Task {
+                    let settings = try? await model.library?.settings()
+                    lookupsOn = (settings?["lookups"] as? [String: Any])?["places"] as? Bool ?? false
+                    confirming = true
+                }
+            } label: {
+                Label("Fix with AI", systemImage: "sparkles")
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(t.onAccent)
+                    .padding(.horizontal, 16).frame(minHeight: 44)
+                    .background(t.accent, in: Capsule())
+            }
+            .buttonStyle(PressStyle())
+            .disabled(model.aiRun != nil)
+            .accessibilityHint("Checks every save in Review, files confident matches and looks up places.")
+            .confirmationDialog(saves.count == 1 ? "Fix 1 save in Review?" : "Fix all \(saves.count) saves in Review?",
+                                isPresented: $confirming, titleVisibility: .visible) {
+                Button(lookupsOn ? "Fix with AI" : "Turn on OpenStreetMap and fix") {
+                    Task {
+                        if !lookupsOn {
+                            do { try await model.library?.updateSettings(["lookups": ["places": true]]) }
+                            catch { model.show("Couldn’t turn on place lookups. Try again."); return }
+                        }
+                        await model.fixWithAI(saves, mapPlaces: true)
+                    }
+                }
+                if !lookupsOn {
+                    Button("Fix without map lookups") { Task { await model.fixWithAI(saves) } }
+                }
+            } message: {
+                let reader = model.appleAI == .ready && !model.aiBackup ? "Apple Intelligence" : "Your AI provider"
+                Text("\(reader) will sort these saves. To pin confirmed places, OpenStreetMap receives each place’s name, city and street when known. You can review uncertain matches in Places.")
+            }
+        }
+    }
+}
+
 /// Review: saves Internet Binder wasn't sure where to put. Each shows why, and three places it most likely
 /// goes (Chrome's topSuggestions); one tap files it and teaches the categorizer.
 struct ReviewScreen: View {
@@ -151,22 +202,7 @@ struct ReviewScreen: View {
                         ScreenHeader(title: "Review", subtitle: "Internet Binder wasn't sure where these go")
                         if !saves.isEmpty { SwipePlayButton(title: "Review", ids: saves.map(\.id)) }
                     }
-                    if model.aiReady && !saves.isEmpty {
-                        let asking = model.aiRun != nil
-                        Button {
-                            Task { await model.fixWithAI(saves) }
-                        } label: {
-                            HStack(spacing: 8) {
-                                if asking { ProgressView().controlSize(.small) } else { Image(systemName: "sparkles") }
-                                Text(asking ? "Asking your AI…" : "Fix all \(saves.count) with AI")
-                            }
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(t.onAccent)
-                            .padding(.horizontal, 16).frame(minHeight: 44)
-                            .background(t.accent, in: Capsule())
-                        }
-                        .disabled(asking)
-                        .accessibilityHint("Sends each save's title and caption to your AI provider, which files the ones it's sure about.")
-                    }
+                    ReviewFixButton()
                     if saves.isEmpty {
                         EmptyNote(symbol: "checkmark.circle", text: "Nothing waiting. Everything has a home.")
                     }
@@ -259,13 +295,11 @@ extension LibraryModel {
     /// Fix with AI for any saves (one, a collection, a Lifestyle view, everything): your provider reads each
     /// again, a product from its picture and its shop page, and a save in Review is filed when it's sure.
     /// A few at a time, so the bar at the bottom can count and Stop works. One Undo takes back the whole run.
-    /// `screen` opens the progress screen (Fix everything). More than one save keeps going when you leave
+    /// More than one save keeps going when you leave
     /// the app (BackgroundWork); what iOS cuts off waits under "Finish fixing" on Home.
-    func fixWithAI(_ saves: [Save], screen: Bool = false) async {
+    func fixWithAI(_ saves: [Save], mapPlaces: Bool = false) async {
         guard let lib = library, !saves.isEmpty, aiRun == nil else { return }
-        aiRun = AIRun(done: 0, total: saves.count)
-        workEnd = nil
-        if screen { workShowing = true }
+        beginAIWork(AIRun(done: 0, total: saves.count))
         let titles = Dictionary(saves.map { ($0.id, $0.title) }, uniquingKeysWith: { a, _ in a })
         if saves.count > 1 {
             BackgroundWork.shared.begin("fix", title: "Fixing saves with AI", subtitle: "0 of \(saves.count)", total: saves.count) { [weak self] in
@@ -278,21 +312,24 @@ extension LibraryModel {
         var filed: [AIFixReport.Filed] = []
         // Runs before aiRun is cleared: the progress screen's ending, from the toast below.
         defer {
-            if let run = aiRun, run.total > 1 {
+            if let run = aiRun {
                 let did = "Checked \(run.done) of \(run.total)" + (changed > 0 ? ", updated \(changed)" : "") + (filed.isEmpty ? "." : ", filed \(filed.count) into collections.")
-                endWork(run, summary: did, rest: run.cutOff ? "Home offers to finish the rest." : "The rest are as they were.")
+                endWork(run, summary: run.total == 1 ? (toast?.text ?? did) : did, rest: run.cutOff ? "Home offers to finish the rest." : "The rest are as they were.")
             }
         }
         var logIds: [String] = []
         var error = ""
         let ids = saves.map(\.id)
-        if saves.count > 1 { aiFixLeft = ids }
+        if saves.count > 1 {
+            AIFixLeft.mapPlaces = mapPlaces
+            aiFixLeft = ids
+        }
         for start in stride(from: 0, to: ids.count, by: 3) {
             if aiRun?.stopping == true { break }
             let chunk = Array(ids[start..<min(start + 3, ids.count)])
             aiRun?.current = chunk
             do {
-                let r = try await lib.fixWithAI(chunk)
+                let r = try await lib.fixWithAI(chunk, mapPlaces: mapPlaces)
                 changed += r.changed
                 products += r.products ?? 0
                 filed += r.filed
@@ -348,11 +385,9 @@ extension LibraryModel {
     /// themselves; this reads them when you ask, one at a time. When your provider says to slow down (429,
     /// overloaded, a timeout) it waits, doubling each time, and tries again; a bad key or no credit stops it.
     /// Pause stops after the save it's on; what's left stays waiting, so running it again resumes.
-    func runAIOnImported(_ saves: [Save], screen: Bool = true) async {
+    func runAIOnImported(_ saves: [Save]) async {
         guard let lib = library, !saves.isEmpty, aiRun == nil else { return }
-        aiRun = AIRun(done: 0, total: saves.count, imported: true)
-        workEnd = nil
-        if screen { workShowing = true }
+        beginAIWork(AIRun(done: 0, total: saves.count, imported: true))
         if saves.count > 1 {
             // What iOS cuts off stays waiting (needsAi), so running it again carries on.
             BackgroundWork.shared.begin("imported", title: "Reading imported saves", subtitle: "0 of \(saves.count)", total: saves.count) { [weak self] in
@@ -363,7 +398,7 @@ extension LibraryModel {
         defer { aiRun = nil; BackgroundWork.shared.end("imported", success: true) }
         var changed = 0, failed = 0, busy = 0, readCount = 0
         defer {
-            if let run = aiRun, run.total > 1 {
+            if let run = aiRun {
                 endWork(run, summary: "Read \(readCount) of \(run.total)" + (changed > 0 ? ", updated \(changed)." : "."), rest: "The rest stay waiting: run it again to carry on.")
             }
         }
@@ -454,7 +489,7 @@ struct FinishFixingButton: View {
         if !saves.isEmpty {
             HStack(spacing: 4) {
                 Button("Finish fixing \(saves.count) \(saves.count == 1 ? "save" : "saves") with AI", systemImage: "sparkles") {
-                    Task { await model.fixWithAI(saves, screen: true) }
+                    Task { await model.fixWithAI(saves, mapPlaces: AIFixLeft.mapPlaces) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Button("Not now", systemImage: "xmark") { model.aiFixLeft = [] }
@@ -500,9 +535,9 @@ struct AIRunBar: View {
 
     var body: some View {
         ZStack {
-            if let run = model.aiRun {
+            if !model.workShowing, let run = model.aiRun {
                 HStack(spacing: 12) {
-                    Button { if run.total > 1 { model.workShowing = true } } label: {
+                    Button { model.workShowing = true } label: {
                         HStack(spacing: 12) {
                             ProgressView(value: Double(run.done), total: Double(max(run.total, 1)))
                                 .progressViewStyle(.circular).controlSize(.small).tint(t.ink)
@@ -514,8 +549,7 @@ struct AIRunBar: View {
                         .frame(minHeight: 44).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(run.total == 1)
-                    .accessibilityHint(run.total > 1 ? "Shows the progress screen." : "")
+                    .accessibilityHint("Shows the progress screen.")
                     .accessibilityIdentifier("aiRunBar")
                     if run.total > 1 && !run.stopping {
                         Button(run.imported ? "Pause" : "Stop") { model.aiRun?.stopping = true }
@@ -526,7 +560,7 @@ struct AIRunBar: View {
                 .ksSurface(radius: 24)
                 .transition(reduce ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 .accessibilityElement(children: .contain)
-            } else if let run = model.syncRun {
+            } else if !model.workShowing, let run = model.syncRun {
                 Button { model.workShowing = true } label: {
                     HStack(spacing: 12) {
                         ProgressView(value: Double(run.done), total: Double(max(run.total, 1)))
