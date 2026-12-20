@@ -80,7 +80,7 @@ export async function fillSave(store, id, { review = false, verify = false, forc
       }
       if (!FILLED_KINDS.includes(kind)) return; // it turned out to be something else
     }
-  } else if (canRead && ((['place', 'media', 'book'].includes(kind) && unnamed) || (kind === 'workout' && !d.exercises?.length))) {
+  } else if (canRead && ((['place', 'media', 'book'].includes(kind) && unnamed) || (kind === 'workout' && !d.exercises?.length && !(item.userFields || []).includes('details')))) {
     // Places review and the Places list's Check with AI: your provider names the place and its city.
     try {
       let patch = null;

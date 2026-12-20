@@ -114,7 +114,12 @@ struct PlacesScreen: View {
     private var list: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 18, pinnedViews: [.sectionHeaders]) {
-                if view != nil, hits != nil, listGroups.isEmpty {
+                if hits != nil, !reviewList.isEmpty {
+                    Button { mode = .review } label: {
+                        Label("Show matches in Review (\(reviewList.count))", systemImage: "arrow.right.circle")
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(t.accent).frame(minHeight: 44)
+                    }
+                } else if view != nil, hits != nil, listGroups.isEmpty {
                     EmptyNote(symbol: "magnifyingglass", text: "No places match “\(query.trimmingCharacters(in: .whitespaces))”.")
                 } else if let view, view.groups.isEmpty {
                     EmptyNote(symbol: "mappin.and.ellipse", text: waiting > 0
@@ -227,6 +232,9 @@ struct PlacesScreen: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(place.title).font(KSFont.name(.headline)).foregroundStyle(t.ink).lineLimit(2)
                 if !detail.isEmpty { Text(detail).font(.subheadline).foregroundStyle(t.inkMuted).lineLimit(2) }
+                if let street = place.details?["address"]?.string, !street.isEmpty {
+                    Text(street).font(.footnote).foregroundStyle(t.inkMuted).lineLimit(2)
+                }
             }
             Spacer(minLength: 0)
             if place.status == "done" {
@@ -500,21 +508,39 @@ struct PlaceFixSheet: View {
     @Environment(LibraryModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
+    @State private var street = ""
+    @State private var postalCode = ""
+    @State private var keepPin = false
     @State private var city = ""
     @State private var region = ""
     @State private var country = ""
     @State private var failed = false
+
+    private var addressChanged: Bool {
+        street != (save.details?["address"]?.string ?? "") || postalCode != (save.details?["postalCode"]?.string ?? "")
+            || city != (save.details?["locality"]?.string ?? "") || region != (save.details?["region"]?.string ?? "")
+            || country != (save.details?["country"]?.string ?? "")
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("Place") { TextField("Name", text: $name) }
                 Section("Where") {
+                    TextField("Street address", text: $street).textContentType(.streetAddressLine1)
                     TextField("City", text: $city).textContentType(.addressCity)
                     TextField("State or region", text: $region).textContentType(.addressState)
+                    TextField("Postal code", text: $postalCode).textContentType(.postalCode)
                     TextField("Country", text: $country).textContentType(.countryName)
                 }
                 .textInputAutocapitalization(.words)
+                if addressChanged, save.placePin != nil {
+                    Section {
+                        Toggle("Keep existing map pin", isOn: $keepPin)
+                    } footer: {
+                        Text("The pin points to the previous address. Keep it only if the location is the same.")
+                    }
+                }
             }
             .navigationTitle("Fix place")
             .navigationBarTitleDisplayMode(.inline)
@@ -527,18 +553,32 @@ struct PlaceFixSheet: View {
                             if case .object(let o)? = save.details {
                                 for (k, v) in o { details[k] = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(v), options: .fragmentsAllowed)) ?? NSNull() }
                             }
+                            if addressChanged {
+                                details["lookup"] = nil
+                                if !keepPin {
+                                    details["lat"] = nil
+                                    details["lng"] = nil
+                                }
+                            }
+                            details["address"] = street
+                            details["postalCode"] = postalCode
                             details["locality"] = city
                             details["region"] = region
                             details["country"] = country
                             // Yours: Read again, AI and lookups leave the name and place alone, and a name
                             // you keep as it was still counts as the place's name.
                             details["source"] = "you"
-                            do { try await model.library?.update(save.id, ["title": name, "details": details, "userFields": ["title"]]) } catch {
+                            var patch: [String: Any] = ["title": name, "details": details, "userFields": ["title"]]
+                            if addressChanged || name != save.title {
+                                patch["placeChoices"] = []
+                                patch["placeResolution"] = NSNull()
+                            }
+                            do { try await model.library?.update(save.id, patch) } catch {
                                 Haptic.refused()
                                 failed = true
                                 return
                             }
-                            model.refresh()
+                            await model.reload()
                             Haptic.settled()
                             done()
                             dismiss()
@@ -549,6 +589,8 @@ struct PlaceFixSheet: View {
             }
             .onAppear {
                 name = save.title
+                street = save.details?["address"]?.string ?? ""
+                postalCode = save.details?["postalCode"]?.string ?? ""
                 city = save.details?["locality"]?.string ?? ""
                 region = save.details?["region"]?.string ?? ""
                 country = save.details?["country"]?.string ?? ""
@@ -557,8 +599,7 @@ struct PlaceFixSheet: View {
         }
         .presentationDetents([.medium, .large])
         // What you typed isn't lost to a stray swipe down: Cancel or Save closes it.
-        .interactiveDismissDisabled(name != save.title || city != (save.details?["locality"]?.string ?? "")
-                                    || region != (save.details?["region"]?.string ?? "") || country != (save.details?["country"]?.string ?? ""))
+        .interactiveDismissDisabled(name != save.title || addressChanged)
     }
 }
 
@@ -594,9 +635,8 @@ struct PlacesMap: View {
 
     private var pinned: [(Save, CLLocationCoordinate2D)] {
         places.compactMap { s in
-            guard let lat = s.details?["lat"]?.number, let lng = s.details?["lng"]?.number,
-                  (-90...90).contains(lat), (-180...180).contains(lng) else { return nil }
-            return (s, CLLocationCoordinate2D(latitude: lat, longitude: lng))
+            guard let pin = s.placePin else { return nil }
+            return (s, pin)
         }
     }
 

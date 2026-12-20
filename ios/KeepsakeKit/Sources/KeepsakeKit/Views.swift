@@ -339,6 +339,11 @@ extension Library {
     public func confirmFiling(_ id: String) async throws { try await core.call("views.confirmFiling", [id]) }
 
     /// Edits fields by hand; the shared store records them in `userFields` so AI and lookups leave them alone.
+    public func editSave(_ id: String, patch: [String: Any]) async throws {
+        try await prepare()
+        try await core.call("views.editSave", [id, patch])
+    }
+
     public func update(_ id: String, _ patch: [String: Any]) async throws { try await core.call("store.updateItem", [id, patch]) }
 
     /// Files saves into a collection and learns from it (Chrome's Move / Review).

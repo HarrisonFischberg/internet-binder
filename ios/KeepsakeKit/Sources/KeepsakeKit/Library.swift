@@ -358,19 +358,39 @@ public final class Library: @unchecked Sendable {
         try await prepare()
         let r = try await core.call("capture", [product, ["source": source, "instant": true]]) as? [String: Any] ?? [:]
         if let message = r["error"] as? String, r["ok"] as? Bool != true { throw CoreError.failed(message) }
-        func decoded(_ v: Any?) -> Save? {
-            guard let v, let d = try? JSONSerialization.data(withJSONObject: v) else { return nil }
-            return try? JSONDecoder().decode(Save.self, from: d)
+        // A JS response alone is not a receipt. The host may dismiss this extension
+        // as soon as capture returns, so require a readable row in the shared library.
+        func persisted(_ value: Any?) throws -> Save {
+            guard let id = (value as? [String: Any])?["id"] as? String,
+                  let item = try self.save(id) else {
+                throw CoreError.failed("Couldn’t verify the save in your library. Try again.")
+            }
+            return item
         }
-        if r["duplicate"] as? Bool == true, let existing = r["existing"] as? [String: Any], let id = existing["id"] as? String {
-            return CaptureResult(save: nil, duplicateOf: try self.save(id), destination: existing["collectionName"] as? String, needsReview: false)
+        if r["duplicate"] as? Bool == true {
+            let existing = r["existing"] as? [String: Any]
+            return CaptureResult(save: nil, duplicateOf: try persisted(existing), destination: existing?["collectionName"] as? String, needsReview: false)
         }
         let classification = r["classification"] as? [String: Any]
-        let item = (r["item"] as? [String: Any])?["id"].flatMap { $0 as? String }.flatMap { try? self.save($0) } ?? decoded(r["item"])
+        let item = try persisted(r["item"])
         let likely = (classification?["alternatives"] as? [[String: Any]] ?? [])
             .filter { $0["isNew"] as? Bool != true && $0["prior"] as? Bool != true }.compactMap { $0["collectionId"] as? String }
         return CaptureResult(save: item, duplicateOf: nil, destination: classification?["collectionName"] as? String,
-                             needsReview: item?.needsReview ?? false, likely: likely)
+                             needsReview: item.needsReview ?? false, likely: likely)
+    }
+
+    /// Keep the share sheet open if its note can't be read back. Match the shared
+    /// store's whitespace rules and reject oversized notes before it can truncate them.
+    public func saveShareNote(_ text: String, for id: String) async throws {
+        let note = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard !note.isEmpty else { return }
+        guard note.utf16.count <= 1000 else {
+            throw CoreError.failed("Shorten the note to 1,000 characters or fewer and tap Done again.")
+        }
+        try await update(id, ["note": note])
+        guard try save(id)?.note == note else {
+            throw CoreError.failed("Couldn’t verify the note in your library. Tap Done to try again.")
+        }
     }
 
     /// A product for `capture` from what another app shared: no page was read, so it's marked sparse

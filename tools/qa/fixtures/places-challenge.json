@@ -1896,8 +1896,7 @@
    "expect": {
     "outcome": "verified",
     "pin": true
-   },
-   "known": "a park name as the city: OpenStreetMap gives the nearest town, so only the state matches; it waits for you instead (safe, not ideal)"
+   }
   },
   {
    "id": "pl-61",

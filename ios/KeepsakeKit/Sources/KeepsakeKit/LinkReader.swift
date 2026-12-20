@@ -40,7 +40,7 @@ public enum LinkReader {
     /// Every request at once; an answer that fails, isn't 2xx or doesn't parse is left out.
     static func fetch(_ requests: [[String: Any]], transport: NetworkTransport) async -> [String: Any] {
         struct Ask: Sendable { let key: String; let url: URL; let html: Bool; let browser: Bool; let keep: [String] }
-        struct Answer: Sendable { let key: String; let html: String?; let json: Data? }
+        struct Answer: Sendable { let key: String; let html: String?; let json: Data?; var mapURL: String? = nil }
         let asks: [Ask] = requests.compactMap { r in
             guard let key = r["key"] as? String, let s = r["url"] as? String, let u = URL(string: s), u.scheme == "https" else { return nil }
             return Ask(key: key, url: u, html: (r["as"] as? String) == "html", browser: r["browser"] as? Bool ?? false, keep: r["keep"] as? [String] ?? [])
@@ -53,6 +53,15 @@ public enum LinkReader {
                     request.setValue(a.html ? "text/html,application/xhtml+xml" : "application/json", forHTTPHeaderField: "Accept")
                     request.setValue("en-US,en;q=0.8", forHTTPHeaderField: "Accept-Language")
                     if a.browser { request.setValue(LinkReader.browserUA, forHTTPHeaderField: "User-Agent") }
+                    if a.key == "page", a.html, let reader = transport as? PageTransport,
+                       isMapShortLink(a.url) {
+                        guard let response = try? await reader.page(request, limit: 8_000_000),
+                              (200..<300).contains(response.status) else { return nil }
+                        let destination = mapDestination(response.url)
+                        guard destination != nil || !response.body.isEmpty else { return nil }
+                        return Answer(key: a.key, html: slim(String(decoding: response.body, as: UTF8.self), keep: a.keep),
+                                      json: nil, mapURL: destination)
+                    }
                     guard let answer = try? await transport.send(request, limit: 8_000_000), (200..<300).contains(answer.status), !answer.body.isEmpty else { return nil }
                     if a.html { return Answer(key: a.key, html: LinkReader.slim(String(decoding: answer.body, as: UTF8.self), keep: a.keep), json: nil) }
                     return Answer(key: a.key, html: nil, json: answer.body)
@@ -64,12 +73,34 @@ public enum LinkReader {
         }
         var out: [String: Any] = [:]
         for a in answers {
+            if let url = a.mapURL { out["mapURL"] = url }
             if let html = a.html { out[a.key] = html; continue }
             guard let data = a.json, let json = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed),
                   json is [String: Any] || json is [Any] else { continue }
             out[a.key] = json
         }
         return out
+    }
+
+    static func isMapShortLink(_ url: URL) -> Bool {
+        switch url.host?.lowercased() {
+        case "maps.app.goo.gl": return true
+        case "goo.gl": return url.path.hasPrefix("/maps/")
+        case "maps.apple.com": return url.path.hasPrefix("/p/")
+        default: return false
+        }
+    }
+
+    static func mapDestination(_ url: URL?) -> String? {
+        guard let url, url.scheme == "https", url.user == nil, url.password == nil else { return nil }
+        switch url.host?.lowercased() {
+        case "google.com", "www.google.com", "maps.google.com":
+            guard url.path.hasPrefix("/maps/place/") || url.path.hasPrefix("/maps/search/") else { return nil }
+        case "maps.apple.com":
+            guard url.path == "/place" || url.path == "/" else { return nil }
+        default: return nil
+        }
+        return url.absoluteString
     }
 
     /// A big page trimmed to what linkReader.js reads from it: its <head> (tags, title, links), its
@@ -101,13 +132,24 @@ extension Library {
     /// Read links you share is off or nothing answered: then the product is returned as it was, saying why.
     public func withLinkRead(_ product: [String: Any], transport: NetworkTransport = URLSessionTransport()) async -> [String: Any] {
         guard let url = (product["canonicalUrl"] as? String) ?? (product["url"] as? String), LinkReader.canRead(url) else { return product }
+        // Safari has already read the live page. Avoid fetching a second, potentially
+        // different variant or branch just because the description was short.
+        if product["source"] as? String == "jsonld", let title = product["title"] as? String, !title.isEmpty {
+            if let place = product["place"] as? [String: Any], place["address"] != nil, place["geo"] != nil { return product }
+            if product["price"] as? NSNumber != nil, !(product["sku"] as? String ?? "").isEmpty { return product }
+        }
         var p = product
         let settings = (try? await settings()) ?? [:]
         if (settings["links"] as? [String: Any])?["readShared"] as? Bool == false { p["linkRead"] = "off"; return p }
         try? await prepare()
         guard let bundle = await LinkReader.read(url, core: core, transport: transport) else { p["linkRead"] = "none"; return p }
+        if let destination = bundle["mapURL"] as? String {
+            p["sourceUrl"] = url
+            p["url"] = destination
+            p["canonicalUrl"] = destination
+        }
         p["linkBundle"] = bundle
-        p["linkUrl"] = url
+        p["linkUrl"] = bundle["mapURL"] ?? url
         return p
     }
 }

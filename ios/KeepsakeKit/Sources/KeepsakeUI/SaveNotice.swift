@@ -20,7 +20,7 @@ public enum SaveNotice {
 
     /// Posts it (when on and allowed), a moment from now so it lands after the share sheet has gone.
     /// Returns once iOS has it, so the extension can close straight after.
-    public static func post(id: String, title: String, destination: String) async {
+    public static func post(id: String, title: String, destination: String, delay: TimeInterval = 1) async {
         guard enabled else { return }
         let center = UNUserNotificationCenter.current()
         let status = await center.notificationSettings().authorizationStatus
@@ -40,7 +40,7 @@ public enum SaveNotice {
             }
         }
         let request = UNNotificationRequest(identifier: "save-\(id)", content: c,
-                                            trigger: UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false))
+                                            trigger: UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false))
         try? await center.add(request)
     }
 

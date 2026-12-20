@@ -48,8 +48,18 @@ final class ShareViewController: UIViewController {
             watching.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [session = state.session] _ in ShareTrace.note(session, word) })
         }
         // From the first moment: if iOS takes the sheet away before Done, a notice still says what happened.
-        state.keepNoticeReady()
-        state.capture = Task { [state] in await state.save(items: extensionContext?.inputItems as? [NSExtensionItem] ?? []) }
+        state.retry = { [weak self] in
+            // One save at a time: a second tap on Try again does nothing while the first is still going.
+            guard let self, !state.running else { return }
+            state.running = true
+            let items = extensionContext?.inputItems as? [NSExtensionItem] ?? []
+            state.phase = .saving
+            state.keepNoticeReady()
+            state.sharedOnly = false
+            state.readSkipped = false
+            Task { [state] in await state.save(items: items) }
+        }
+        state.retry()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -146,8 +156,6 @@ final class ShareState {
     /// The two libraries a save can live in.
     enum Shelf: Hashable { case collections, lifestyle }
     static let review = "review"
-    /// What's already waiting in Review (not counting this save).
-    var waiting = Library.Waiting()
     var phase: Phase = .saving
     var save: Save?
     var destinations: [Destination] = []
@@ -155,21 +163,34 @@ final class ShareState {
     var shelfPreview = Library.Shelf()
     var destination: String?          // Destination.value, or `review`
     var destinationLabel = ""
-    /// The library being looked through; nil shows the two library cards.
+    /// The library being looked through; nil shows the confirmation.
     var shelf: Shelf?
-    var touched = false
+    var sharedOnly = false
     /// It wasn't sure where this goes (it's waiting in Review): the three likeliest homes, shown as
     /// tiles in place of the two library cards. Empty when it filed the save by itself.
     private(set) var picks: [Destination] = []
     /// Whether the sorter ranked any of them; if not, they're the places you file to most, and the sheet says so.
     private(set) var picksSorted = false
-    /// The choices can be drawn in their final shape: at once when it filed itself, and once the groups
-    /// are read when it's waiting in Review (the tiles need them).
+    /// Wait for the filing destination and suggestions before showing the controls.
     private(set) var ready = false
     var note = ""
+    var waiting = Library.Waiting()
+    private(set) var previewHost: String?
+    private(set) var previewTitle: String?
     var finish: () -> Void = {}
-    /// Reading and saving what was shared; Done waits on it if it's still going.
-    var capture: Task<Void, Never>?
+    var retry: () -> Void = {}
+    var running = false
+    var errorMessage: String?
+    private(set) var filing = false
+    private(set) var savingNote = false
+    private var read: Task<[String: Any], Never>?
+    var canSkip: Bool { read != nil && read?.isCancelled == false }
+    var readSkipped = false
+    func skipRead() {
+        guard let read, !read.isCancelled else { return }
+        readSkipped = true
+        read.cancel()
+    }
     /// Done or Undo was tapped: the sheet is on its way out, so a second tap does nothing.
     private(set) var closing = false
     private var library: Library?
@@ -178,6 +199,7 @@ final class ShareState {
     /// This opening of the sheet, for its standby notice (SaveNotice.standby).
     let session = UUID().uuidString
     private var standby: Task<Void, Never>?
+    private var noticeAllowed = false
 
     /// What the standby notice should say now; nil when there's nothing to say (a duplicate, a failure).
     private var standbyNow: SaveNotice.Standby? {
@@ -193,7 +215,8 @@ final class ShareState {
     func keepNoticeReady() {
         guard standby == nil else { return }
         standby = Task { [weak self] in
-            guard await SaveNotice.allowed() else { return }
+            guard await SaveNotice.allowed(), !Task.isCancelled else { return }
+            self?.noticeAllowed = true
             while !Task.isCancelled, let self {
                 await self.pushNoticeBack()
                 try? await Task.sleep(for: SaveNotice.standbyBeat)
@@ -202,34 +225,69 @@ final class ShareState {
     }
 
     private func pushNoticeBack() async {
-        guard onScreen || closing, standby?.isCancelled == false, let what = standbyNow else { return }
+        guard noticeAllowed, onScreen || closing, standby?.isCancelled == false, let what = standbyNow else { return }
         await SaveNotice.standby(session, what)
     }
 
     /// Done, Undo, a duplicate or a failure: no standby notice any more.
     private func endNotice() async {
         standby?.cancel()
-        await standby?.value
-        SaveNotice.endStandby(session)
+        // Before permission is granted there is no notice to cancel. Do not hold
+        // the host open waiting for a permission query or an unscheduled request.
+        if noticeAllowed {
+            await standby?.value
+            SaveNotice.endStandby(session)
+        }
+        standby = nil
+        noticeAllowed = false
     }
 
     func save(items: [NSExtensionItem]) async {
+        running = true
+        defer { running = false }
         let shared = await SharedContent.read(from: items)
+        previewHost = (shared.url ?? shared.page?["url"] as? String).flatMap { URL(string: $0)?.host }
+        previewTitle = shared.title ?? shared.page?["title"] as? String
         ShareTrace.note(session, "read what was shared")
         do {
             let library = try ShareLibrary.open()
             self.library = library
+            guard shared.page != nil || shared.url != nil || shared.image != nil || shared.title != nil || shared.text != nil else {
+                phase = .failed("No readable link, text or image came through.")
+                await endNotice()
+                return
+            }
             var product: [String: Any]
             // A post on X opened in Safari: X's page has no text until its script runs, so its embed data is read too.
             if let page = shared.page {
                 product = await library.withXPost(page)
                 // A page whose own tags said little (a TikTok or Reddit post in Safari): its site's public data too.
                 if product["xBundle"] == nil, ((product["description"] as? String) ?? "").count < 40 { product = await library.withLinkRead(product) }
-            } else { product = await library.sharedProduct(url: shared.url, title: shared.title, text: shared.text) }
+            } else if shared.url != nil {
+                let lookup = Task { await library.sharedProduct(evidence: shared.evidence) }
+                read = lookup
+                // Preserve quick metadata responses without holding a usable
+                // caption behind the full public-page timeout on a slow connection.
+                let deadline = shared.evidence.hasStructuredCaption ? Task {
+                    try await Task.sleep(for: .milliseconds(750))
+                    lookup.cancel()
+                } : nil
+                product = await lookup.value
+                deadline?.cancel()
+                read = nil
+            } else {
+                product = Library.sharedProduct(url: nil, title: shared.title, text: shared.text)
+            }
             // A screenshot or photo with no link: its picture and the text read from it, on this device.
             if shared.page == nil, shared.url == nil, let image = shared.image {
                 product = await ImageCapture.product(from: image)
+            } else if let provider = shared.attachment, let image = await SharedContent.loadImage(provider) {
+                // Read after the optional public lookup. Only the local capture rules see the OCR.
+                product["attachedOCR"] = await ImageCapture.ocr(from: image)
             }
+            let status = (product["igRead"] ?? product["xRead"] ?? product["linkRead"]) as? String
+            sharedOnly = status == "off" || status == "none" ||
+                (readSkipped && product["igBundle"] == nil && product["xBundle"] == nil && product["linkBundle"] == nil)
             let result = try await library.capture(product: product)
             if let dup = result.duplicateOf {
                 save = dup
@@ -254,22 +312,35 @@ final class ShareState {
             // Where it went, as far as the save itself says (the exact name follows below).
             destinationLabel = s.hasOwnView ? KindStyle(s.kind).plural
                 : (s.collectionId ?? "").isEmpty ? "Review" : (result.destination ?? "")
-            // It filed itself: the two library cards show at once, as they always have. Headed for Review:
-            // the choices wait a moment for the groups, so the three tiles are drawn once, in place.
-            ready = s.hasOwnView || !(s.collectionId ?? "").isEmpty
+            // Wait for destination IDs before allowing a move.
+            ready = false
             phase = .saved
             ShareTrace.note(session, "saved")
-            // It's in the library: from here the standby notice says so, before anything else is read or drawn.
-            await pushNoticeBack()
+            // It's in the library: from here the standby notice says so, before anything else is read or
+            // drawn. iOS has stopped the sheet for memory right after a save; the notice must not say "Not saved yet".
             Haptic.saved()
+            await pushNoticeBack()
+            // Done is available now. Skip destination artwork if already closing.
+            guard !closing else { return }
             Haptic.readyFiled()
+            // Rank shelf covers off the main thread while destination IDs load.
+            // A large library should never block the preview or Done button.
+            let covers = Task.detached(priority: .userInitiated) {
+                (try? library.shelf(excluding: s.id)) ?? Library.Shelf()
+            }
             destinations = (try? await library.destinations()) ?? []
-            shelfPreview = (try? library.shelf(excluding: s.id)) ?? Library.Shelf()
-            waiting = (try? library.waiting(excluding: s.id)) ?? Library.Waiting()
+            guard !closing else { return }
             let here = s.hasOwnView ? "kind:\(s.kind)" : s.collectionId
+            let needsSuggestions = (here ?? "").isEmpty
+            if needsSuggestions { shelfPreview = await covers.value }
+            guard !closing else { return }
             if let d = destinations.first(where: { $0.value == here }) {
                 destination = d.value
                 destinationLabel = d.label
+            } else if let here, !here.isEmpty {
+                // If the list read failed, don't claim a persisted save moved to Review.
+                destination = here
+                if destinationLabel.isEmpty { destinationLabel = "Collections" }
             } else {
                 destination = Self.review
                 destinationLabel = "Review"
@@ -277,8 +348,15 @@ final class ShareState {
                 picksSorted = picks.contains { result.likely.contains($0.value) }
             }
             ready = true
-            library.trim()
             UIAccessibility.post(notification: .announcement, argument: "Saved to \(destinationLabel)")
+            await pushNoticeBack()
+            if !needsSuggestions { shelfPreview = await covers.value }
+            if picks.isEmpty && !closing {
+                waiting = await Task.detached(priority: .userInitiated) {
+                    (try? library.waiting(excluding: s.id)) ?? Library.Waiting()
+                }.value
+            }
+            library.trim()
         } catch {
             phase = .failed(error.localizedDescription)
             ShareTrace.note(session, "failed")
@@ -313,58 +391,75 @@ final class ShareState {
     }
 
     func open(_ shelf: Shelf?) {
-        touched = true
         Haptic.pageTurned()
         self.shelf = shelf
     }
 
-    /// Puts it in a group, then shows the two libraries again with where it went.
-    func put(_ d: Destination) { put(d.value, d.label) }
+    /// A choice appears as selected only after the write completes. The sheet
+    /// stays open on errors so the user can retry without losing their save.
+    func put(_ d: Destination) { file(destination: d.value) }
 
-    private func put(_ value: String, _ label: String) {
-        guard let save, let library else { return }
-        touched = true
-        destination = value
-        destinationLabel = label
-        shelf = nil
-        Haptic.dropped()
-        UIAccessibility.post(notification: .announcement, argument: "Going to \(label)")
-        Task { _ = try? await library.put([save.id], in: value) }
-    }
-
-    /// Not sure yet: it waits in Review, where Internet Binder suggests a home later.
     func toReview() {
-        guard let save, let library, destination != Self.review else { shelf = nil; return }
-        touched = true
-        destination = Self.review
-        destinationLabel = "Review"
-        shelf = nil
-        Haptic.settled()
-        UIAccessibility.post(notification: .announcement, argument: "Going to Review")
-        Task { try? await library.toReview([save.id]) }
+        guard destination != Self.review else { shelf = nil; return }
+        file(destination: Self.review)
     }
 
     func createCollection(_ name: String) {
-        let name = name.trimmingCharacters(in: .whitespaces)
-        guard let library, !name.isEmpty else { return }
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { file(destination: "", creating: name) }
+    }
+
+    private func file(destination value: String, creating name: String? = nil) {
+        guard !filing, !savingNote, !closing, ready, let save, let library else { return }
+        filing = true
         Task {
-            guard let c = try? await library.createCollection(named: name) else { Haptic.refused(); return }
-            destinations = (try? await library.destinations()) ?? destinations
-            put(c.id, c.name)
+            defer { filing = false }
+            do {
+                var target = value
+                if let name {
+                    let collection = try await library.createCollection(named: name)
+                    target = collection.id
+                    destinations = try await library.destinations()
+                }
+                let label: String
+                if target == Self.review {
+                    try await library.toReview([save.id])
+                    label = "Review"
+                } else {
+                    label = try await library.put([save.id], in: target)
+                }
+                destination = target
+                destinationLabel = label
+                self.save = (try? library.save(save.id)) ?? save
+                shelf = nil
+                Haptic.dropped()
+                UIAccessibility.post(notification: .announcement, argument: "Saved to \(label)")
+                await pushNoticeBack()
+            } catch {
+                errorMessage = "Couldn’t move this save. Check its destination and try again."
+                Haptic.refused()
+            }
         }
     }
 
     func undo() {
-        guard !closing else { return }
+        guard !filing, !savingNote, !closing, let save, let library else { return }
         closing = true
         ShareTrace.note(session, "Undo")
-        Haptic.undo()
-        guard let save, let library else { finish(); return }
-        // The save is gone before the sheet is; telling iCloud can wait for the moment after.
         Task {
+            // The notice goes first: if iOS stops the sheet in between, a kept save with no notice is the
+            // safer end than "Saved to …" for a save that is gone.
             await endNotice()
-            try? await library.undoSave(save.id)
-            closeThen { [self] in await sendToICloud(save.id) }
+            do {
+                try await library.undoSave(save.id)
+                Haptic.undo()
+                closeThen { [self] in await sendToICloud(save.id) }
+            } catch {
+                closing = false
+                keepNoticeReady()
+                errorMessage = "Couldn’t undo this save. Try again."
+                Haptic.refused()
+            }
         }
     }
 
@@ -383,29 +478,39 @@ final class ShareState {
         }
     }
 
-    /// Done: the save stays where it is now, and a notification says so (tap it to open the save).
-    /// The tap answers at once (a tap you feel, the sheet goes); the note, the sorter's lesson, the
-    /// notification and iCloud finish in the moment after, while iOS keeps the extension alive for them.
+    /// Only optional work can outlive the sheet. Keep a failed note editable
+    /// on the original save so retrying never creates a second item.
     func done() {
-        guard !closing else { return }
-        closing = true
+        guard !filing, !savingNote, !closing else { return }
+        switch phase {
+        case .saving: return
+        case .failed, .duplicate:
+            closing = true
+            finish()
+            return
+        case .saved: break
+        }
+        guard let save, let library else { return }
+        savingNote = true
         ShareTrace.note(session, "Done")
-        // A firm press you can't miss; the sheet goes as soon as it has played.
-        Haptic.filed()
-        let note = note.trimmingCharacters(in: .whitespaces), capture = capture
-        closeThen { [self] in
-            // Done while it still says Saving: let the save land first instead of dropping it.
-            await capture?.value
-            // The real notice comes next, so the standby one goes.
-            await endNotice()
-            guard let save, let library else { return }
-            let kept: Bool
-            if case .saved = phase { kept = true } else { kept = false }
-            if !note.isEmpty { try? await library.update(save.id, ["note": note]) }
-            // Kept where it went: that's a choice the sorter learns from (a save you moved already taught it).
-            if kept { try? await library.confirmFiling(save.id) }
-            if kept { await SaveNotice.post(id: save.id, title: save.title, destination: destinationLabel) }
-            await sendToICloud(save.id)
+        Task {
+            do {
+                try await library.saveShareNote(note, for: save.id)
+            } catch {
+                savingNote = false
+                errorMessage = "Your item was saved, but the note couldn’t be confirmed. " + error.localizedDescription
+                Haptic.refused()
+                return
+            }
+            closing = true
+            savingNote = false
+            Haptic.filed()
+            closeThen { [self] in
+                await endNotice()
+                await SaveNotice.post(id: save.id, title: save.title, destination: destinationLabel)
+                try? await library.confirmFiling(save.id)
+                await sendToICloud(save.id)
+            }
         }
     }
 
@@ -435,50 +540,66 @@ final class ShareState {
 struct SharedContent {
     var page: [String: Any]?
     var image: UIImage?
-    var url: String?
-    var title: String?
-    var text: String?
+    var attachment: NSItemProvider?
+    var evidence = ShareEvidence(explicitURL: nil, title: nil, fragments: [])
+    var url: String? { evidence.url }
+    var title: String? { evidence.title }
+    var text: String? { evidence.text }
 
     static func read(from items: [NSExtensionItem]) async -> SharedContent {
         var out = SharedContent()
+        var url: String?
+        var title: String?
+        var fragments: [String] = []
+        var imageProvider: NSItemProvider?
         for item in items {
-            if out.title == nil, let t = item.attributedContentText?.string, !t.isEmpty { out.title = t }
+            if let t = item.attributedContentText?.string, !t.isEmpty {
+                if title == nil { title = t } else { fragments.append(t) }
+            }
             for provider in item.attachments ?? [] {
-                if out.page == nil, provider.hasItemConformingToTypeIdentifier(UTType.propertyList.identifier),
+                if provider.hasItemConformingToTypeIdentifier(UTType.propertyList.identifier),
                    let dict = try? await provider.loadItem(forTypeIdentifier: UTType.propertyList.identifier) as? NSDictionary,
                    let results = dict[NSExtensionJavaScriptPreprocessingResultsKey] as? [String: Any] {
                     if let json = results["product"] as? String, !json.isEmpty,
                        let product = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] {
                         out.page = product
                     }
-                    out.url = out.url ?? (results["url"] as? String)
-                    out.title = out.title ?? (results["title"] as? String)
-                } else if out.url == nil, provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
-                          let url = try? await provider.loadItem(forTypeIdentifier: UTType.url.identifier) as? URL {
-                    out.url = url.absoluteString
-                } else if out.image == nil, provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
-                          let item = try? await provider.loadItem(forTypeIdentifier: UTType.image.identifier) {
-                    // Read no bigger than a screenshot: a full-size photo decoded whole is more memory than
-                    // the share sheet has (ImageCapture.load).
-                    if let img = item as? UIImage { out.image = img }
-                    else if let u = item as? URL { out.image = ImageCapture.load(u) }
-                    else if let data = item as? Data { out.image = ImageCapture.load(data) }
-                } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
-                          let text = try? await provider.loadItem(forTypeIdentifier: UTType.plainText.identifier) as? String {
-                    // Many apps share a link inside text ("Look at this https://…").
-                    if out.url == nil, let found = text.firstLink { out.url = found }
-                    out.text = text
+                    url = url ?? (results["url"] as? String)
+                    title = title ?? (results["title"] as? String)
                 }
+                if url == nil, provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
+                   let link = try? await provider.loadItem(forTypeIdentifier: UTType.url.identifier) as? URL,
+                   ["http", "https"].contains(link.scheme?.lowercased() ?? "") {
+                    url = link.absoluteString
+                }
+                if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
+                   let text = try? await provider.loadItem(forTypeIdentifier: UTType.plainText.identifier) as? String {
+                    fragments.append(text)
+                }
+                // Prefer a separate picture to a link provider's optional preview.
+                if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
+                   imageProvider == nil || imageProvider?.registeredTypeIdentifiers.contains(UTType.url.identifier) == true {
+                    imageProvider = provider
+                }
+            }
+        }
+        out.evidence = ShareEvidence(explicitURL: url, title: title, fragments: fragments)
+        if let provider = imageProvider {
+            if out.url == nil && out.page == nil {
+                out.image = await loadImage(provider)
+            } else if !out.evidence.hasStructuredCaption {
+                out.attachment = provider
             }
         }
         return out
     }
-}
 
-extension String {
-    var firstLink: String? {
-        let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
-        return detector?.firstMatch(in: self, range: NSRange(startIndex..., in: self))?.url?.absoluteString
+    static func loadImage(_ provider: NSItemProvider) async -> UIImage? {
+        guard let item = try? await provider.loadItem(forTypeIdentifier: UTType.image.identifier) else { return nil }
+        if let img = item as? UIImage { return img }
+        if let url = item as? URL, url.isFileURL { return ImageCapture.load(url) }
+        if let data = item as? Data { return ImageCapture.load(data) }
+        return nil
     }
 }
 
@@ -487,7 +608,7 @@ struct ShareCard: View {
     @Environment(\.ks) private var t
     @Environment(\.accessibilityReduceMotion) private var reduce
     @Environment(\.dynamicTypeSize) private var typeSize
-    @State private var appeared = false
+    @State private var slowRead = false
     @State private var writing = false
     @State private var naming = false
     @State private var newName = ""
@@ -507,34 +628,63 @@ struct ShareCard: View {
             // times a second into full-screen buffers, tens of MB on a phone, and with the shared code loaded
             // it left a save so little room that iOS sometimes stopped the sheet as it saved. OrbitLines
             // (still, drawn once) carries the look here.
-            t.table.ignoresSafeArea()
+            t.table.ignoresSafeArea().onTapGesture { noteFocused = false }
             OrbitLines()
             VStack(alignment: .leading, spacing: 16) {
-                status
+                VStack(alignment: .leading, spacing: 0) {
+                    status
+                    if let save = state.save, state.shelf == nil, !noteFocused, !searching {
+                        let summary = save.captureSummary
+                        Label(summary.text, systemImage: summary.needsReview ? "info.circle" : "list.bullet")
+                            .font(.footnote).foregroundStyle(summary.needsReview ? t.ink : t.inkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(summary.text)
+                            .accessibilityIdentifier("capture.summary")
+                    }
+                }
                 if let save = state.save {
                     // Accessibility text sizes: the save as its small card, so the three choices and Done fit.
-                    if state.shelf == nil && !typeSize.isAccessibilitySize {
+                    if state.shelf == nil && !typeSize.isAccessibilitySize && !noteFocused {
                         Spacer(minLength: 4)
                         SaveObject(save)
                             .frame(maxWidth: 210)
                             .frame(maxWidth: .infinity)
                             // Set down a touch askew, like the card in Chrome's popup.
-                            .rotationEffect(.degrees(appeared || reduce ? -2 : -8))
-                            .scaleEffect(appeared || reduce ? 1 : 0.85)
-                            .opacity(appeared ? 1 : 0)
-                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                            .rotationEffect(.degrees(-2))
+                            .transition(reduce ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
                         Spacer(minLength: 12)
                     } else if !searching {
                         compact(save).transition(.opacity)
                     }
                 } else if case .saving = state.phase {
                     Spacer()
-                    ProgressView().frame(maxWidth: .infinity)
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        if slowRead, let hint = state.previewTitle ?? state.previewHost {
+                            Text(hint).font(.headline).foregroundStyle(t.ink).lineLimit(2)
+                                .multilineTextAlignment(.center)
+                        }
+                        if slowRead && state.canSkip {
+                            Button("Save without waiting for details") { state.skipRead() }
+                                .font(.subheadline.weight(.semibold)).foregroundStyle(t.accent)
+                                .frame(minHeight: 44)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .task {
+                        slowRead = false
+                        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                        slowRead = true
+                    }
                     Spacer()
                 } else {
                     Spacer()
                 }
-                if case .saved = state.phase, state.ready {
+                if case .failed = state.phase {
+                    Button("Try again") { state.retry() }.frame(minHeight: 44)
+                }
+                if case .saved = state.phase, state.ready, !noteFocused {
                     Group {
                         if let shelf = state.shelf { groups(shelf) } else { libraries }
                     }
@@ -550,12 +700,18 @@ struct ShareCard: View {
                 if !searching { HStack(spacing: 10) {
                     if case .saved = state.phase, !writing {
                         secondary("Add a note", "square.and.pencil") {
-                            state.touched = true
                             writing = true
                             noteFocused = true
                         }
                     }
-                    PrimarySlab("Done", symbol: "checkmark") { state.done() }
+                    switch state.phase {
+                    case .saving:
+                        PrimarySlab("Saving…", symbol: "hourglass") {}.disabled(true)
+                    case .failed:
+                        PrimarySlab("Close", symbol: "xmark") { state.done() }
+                    case .saved, .duplicate:
+                        PrimarySlab("Done", symbol: "checkmark") { state.done() }
+                    }
                 } }
             }
             .padding(.horizontal, 20).padding(.top, 20).padding(.bottom, 12)
@@ -563,8 +719,11 @@ struct ShareCard: View {
             .animation(KSMotion.or(KSMotion.settle, reduce: reduce), value: state.destination)
             .animation(KSMotion.or(KSMotion.settle, reduce: reduce), value: searching)
         }
-        .simultaneousGesture(TapGesture().onEnded { state.touched = true })
-        .onAppear { withAnimation(KSMotion.or(KSMotion.lift, reduce: reduce).delay(0.05)) { appeared = true } }
+        .disabled(state.filing || state.savingNote || state.closing)
+        .alert("Couldn’t finish", isPresented: Binding(get: { state.errorMessage != nil }, set: { if !$0 { state.errorMessage = nil } })) {
+            Button("OK") { state.errorMessage = nil }
+        } message: { Text(state.errorMessage ?? "") }
+        .animation(KSMotion.or(KSMotion.settle, reduce: reduce), value: state.save?.id)
         .onChange(of: state.shelf) { query = "" }
         .alert("New collection", isPresented: $naming) {
             TextField("Name", text: $newName)
@@ -582,8 +741,9 @@ struct ShareCard: View {
                 Text("Saving").font(.subheadline.weight(.semibold)).foregroundStyle(t.ink)
             case .saved:
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(KindStyle("recipe").color)
-                Text("Saved").font(.subheadline.weight(.semibold)).foregroundStyle(t.ink)
-                if state.save?.isFinishing == true { Text("· finishing details").font(.subheadline).foregroundStyle(t.inkMuted) }
+                Text(state.filing ? "Moving…" : "Saved").font(.subheadline.weight(.semibold)).foregroundStyle(t.ink)
+                if state.sharedOnly { Text("· shared details only").font(.footnote).foregroundStyle(t.inkMuted) }
+                else if state.save?.isFinishing == true { Text("· finishing details").font(.subheadline).foregroundStyle(t.inkMuted) }
             case .duplicate:
                 Image(systemName: "bookmark.fill").foregroundStyle(t.accent)
                 Text("Already saved in \(state.destinationLabel)").font(.subheadline.weight(.semibold)).foregroundStyle(t.ink)

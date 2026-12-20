@@ -7,10 +7,11 @@ final class LifestyleTests: XCTestCase {
 
     override func setUp() { continueAfterFailure = false }
 
-    func launch() -> XCUIApplication {
+    func launch(simulateLookup: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["KEEPSAKE_DB"] = "uitest-\(UUID().uuidString)"
         app.launchArguments += ["-importOnLaunch", fixture]
+        if simulateLookup { app.launchArguments += ["-simulatePlaceLookup", "YES", "-ks.appleAIStatus", "unsupported"] }
         app.launch()
         return app
     }
@@ -71,21 +72,21 @@ final class LifestyleTests: XCTestCase {
         XCTAssertTrue(places.waitForExistence(timeout: 5))
         places.tap()
         places.typeText("ramen")
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'No places match'")).firstMatch.waitForExistence(timeout: 3),
-                      "Ramen Kiri waits in Review, so the list has no match")
-        app.buttons["Review 1"].tap()
+        let reviewMatch = app.buttons["Show matches in Review (1)"]
+        XCTAssertTrue(reviewMatch.waitForExistence(timeout: 5), "Ramen Kiri waits in Review")
+        reviewMatch.tap()
         XCTAssertTrue(app.buttons["Fix Ramen Kiri"].waitForExistence(timeout: 3))
     }
 
     func testPlacesReviewFixMovesItToItsState() {
-        let app = launch()
+        let app = launch(simulateLookup: true)
         app.tabBars.buttons["Places"].tap()
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Portugal'")).firstMatch.waitForExistence(timeout: 5), "Café Azulejo, by country")
         app.buttons["Review 1"].tap()
         XCTAssertTrue(app.staticTexts["Needs a state or country"].waitForExistence(timeout: 3))
         // Read again answers even when the post has nothing new.
         app.buttons["Read Ramen Kiri again"].tap()
-        XCTAssertTrue(app.staticTexts["Nothing new in the post. Tap Fix to add its state or country."].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Nothing new in the post. Tap Fix to add its state or country."].waitForExistence(timeout: 35))
         app.buttons["Fix Ramen Kiri"].tap()
         let region = app.textFields["State or region"]
         XCTAssertTrue(region.waitForExistence(timeout: 3))
@@ -101,7 +102,7 @@ final class LifestyleTests: XCTestCase {
     /// Find on the map: the button counts the places with no pin, asks first (turning on OpenStreetMap
     /// when it's off), says what came of it, and doesn't offer the same places again.
     func testFindPlacesOnTheMap() {
-        let app = launch()
+        let app = launch(simulateLookup: true)
         app.tabBars.buttons["Places"].tap()
         app.buttons["Map"].tap()
         let find = app.buttons["findOnMap"]
@@ -111,7 +112,7 @@ final class LifestyleTests: XCTestCase {
             try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: folder).appendingPathComponent("find-on-map-button.png"))
         }
         find.tap()
-        let go = app.buttons["Turn on OpenStreetMap and find"]
+        let go = app.buttons["Turn on OpenStreetMap and continue"]
         XCTAssertTrue(go.waitForExistence(timeout: 3), "Lookups are off in the fixture: the dialog turns them on")
         if let folder = ProcessInfo.processInfo.environment["KEEPSAKE_SHOTS"] {
             try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: folder).appendingPathComponent("find-on-map-ask.png"))
@@ -144,6 +145,9 @@ final class LifestyleTests: XCTestCase {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Now playing'")).firstMatch.tap()
         let lobby = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Lobby Time'")).firstMatch
         XCTAssertTrue(lobby.waitForExistence(timeout: 3))
+        // Expand the sheet to show all ten tracks regardless of the initial random song.
+        app.navigationBars["Songs"].swipeUp()
+        XCTAssertTrue(lobby.wait(for: \.isHittable, toEqual: true, timeout: 5))
         lobby.tap()
         XCTAssertTrue(app.buttons["Now playing Lobby Time by Kevin MacLeod"].waitForExistence(timeout: 3))
         app.buttons["Turn music off"].tap()

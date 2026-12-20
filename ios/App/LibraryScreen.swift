@@ -265,12 +265,18 @@ struct LibraryScreen: View {
     @ViewBuilder private var overview: some View {
         VStack(alignment: .leading, spacing: 30) {
             if filter == .all, model.reviewCount > 0 { reviewRow }
-            // In Home's order: drag the sections there, and the stacks within them here.
             ForEach(HomeSections.order(sectionOrder), id: \.self) { section in
                 if section == "collections", filter != .lifestyle {
                     let filed = model.index.collected.count
                     GroupSection(title: "Collections", detail: "\(count(collections.count, "collection")) · \(count(filed, "save"))") {
-                        CollectionTiles(collections: collections) { naming = true }
+                        if filter == .all && filed == 0 && !model.index.lifestyle.isEmpty {
+                            DisclosureGroup("Empty collections") {
+                                CollectionTiles(collections: collections) { naming = true }
+                            }
+                            .tint(t.accent).padding(14).ksSurface()
+                        } else {
+                            CollectionTiles(collections: collections) { naming = true }
+                        }
                     }
                 }
                 if section == "lifestyle", filter != .collections {

@@ -17,7 +17,7 @@
 
 import { uid, nowIso } from './util.js';
 import { kindOf, placeFromText, placeFromPost, looksLikeAddress, sanitizeDetails } from './kinds.js';
-import { placeNamed } from './places.js';
+import { placeNamed, stateCode } from './places.js';
 import { sameName, searchPlaces, inArea, sameStreet, apart } from './lookups.js';
 import { findPlaceWithAI, keyFor, supportsWebLookup } from '../ai/provider.js';
 
@@ -76,14 +76,25 @@ const statedIn = (fact, texts) => {
 export function checkCandidate(c, clues, { osm = [] } = {}) {
   const nameOk = clues.names.some((n) => sameName(n, c.name)) || clues.handles.some((h) => sameName(nameFromHandle(h), c.name));
   const area = { city: c.locality, town: c.locality, state: c.region, 'ISO3166-2-lvl4': /^[A-Z]{2}$/.test(c.region || '') ? `US-${c.region}` : '' };
-  const areaOk = !!(clues.locality || clues.region) && inArea(clues.locality, clues.region, area) && !!(c.locality || c.region);
+  // A park spans towns. Require an exact named outdoor feature in the same state,
+  // backed by one map result, before accepting a different nearest town.
+  const parkFeature = c.source === 'openstreetmap' && /\b(?:national|state) park$/i.test(clues.locality)
+    && /^(?:peak|trailhead|hiking trail|waterfall|viewpoint)$/i.test(c.category)
+    && stateCode(clues.region) && stateCode(clues.region) === stateCode(c.region)
+    && clues.names.some((n) => norm(n) === norm(c.name))
+    && osm.filter((o) => sameName(o.name, c.name)).length === 1;
+  const areaOk = !!parkFeature || !!(clues.locality || clues.region) && inArea(clues.locality, clues.region, area) && !!(c.locality || c.region);
   const streetOk = !!(clues.address && c.address) && sameStreet(clues.address, { road: String(c.address).replace(/^\d+[a-z]?\s+/i, ''), house_number: (String(c.address).match(/^(\d+[a-z]?)\s/i) || [])[1] || '' });
   // Where its address and pin come from. The model alone is never enough.
   const confirmedBy = [];
   if (c.source === 'openstreetmap') confirmedBy.push('openstreetmap');
   let pin = c.source === 'openstreetmap' && c.lat != null ? { lat: c.lat, lng: c.lng, url: c.url } : null;
   if (c.source === 'web') {
-    const match = osm.find((o) => sameName(o.name, c.name) && (inArea(c.locality, c.region, o.raw) || (c.address && sameStreet(c.address, o.raw))));
+    // A same-name branch across town must never supply this listing's pin.
+    const matches = osm.filter((o) => sameName(o.name, c.name)
+      && inArea(c.locality, c.region, o.raw)
+      && (!c.address || sameStreet(c.address, o.raw)));
+    const match = matches.find((o) => matches.every((other) => other === o || (o.url && other.url === o.url)));
     if (match) { confirmedBy.push('openstreetmap'); pin = { lat: match.lat, lng: match.lng, url: match.url }; }
     if (c.address && statedIn(c.address, c.quotes || [])) confirmedBy.push('cited-page');
   }
@@ -117,7 +128,11 @@ export function resolvePlace(clues, { osm = [], web = null } = {}) {
   }
   // A name that only contains the post's ("Kismet Rotisserie" for "Kismet") needs a map or the street to agree.
   // A city that only the location tag gives isn't enough without the street either.
-  const passes = (c) => c.check.nameOk && (c.check.exact || c.check.streetOk || c.check.confirmedBy.includes('openstreetmap'))
+  // A matching name and city cannot overrule a different branch's address,
+  // and a matching street cannot overrule a conflicting state.
+  const conflicts = (c) => (clues.address && c.address && !c.check.streetOk)
+    || (stateCode(clues.region) && stateCode(c.region) && stateCode(clues.region) !== stateCode(c.region));
+  const passes = (c) => !conflicts(c) && c.check.nameOk && (c.check.exact || c.check.streetOk || c.check.confirmedBy.includes('openstreetmap'))
     && (c.check.streetOk || (c.check.areaOk && !clues.tagOnly)) && c.check.confirmedBy.length > 0;
   const ranked = merged
     .map((c) => ({ ...c, score: (c.check.nameOk ? 4 : 0) + (c.check.streetOk ? 3 : 0) + (c.check.areaOk ? 2 : 0) + c.check.confirmedBy.length + (c.check.sourced ? 1 : 0) }))
@@ -159,6 +174,8 @@ export function planPlaceResolution(item, result, { at = nowIso() } = {}) {
     fill('locality', c.locality);
     fill('region', c.region);
     fill('postalCode', c.postalCode);
+    fill('country', c.country);
+    fill('category', c.category);
     if (next.lat == null && c.check.pin) Object.assign(next, { lat: c.check.pin.lat, lng: c.check.pin.lng });
     next.lookup = { source: c.check.pin ? 'OpenStreetMap' : 'Web', url: c.check.pin?.url || c.url || '', verifiedBy: confirmed, at };
     if (next.source === 'you' && !yours) next.source = 'page';

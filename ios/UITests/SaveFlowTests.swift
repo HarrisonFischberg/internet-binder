@@ -114,6 +114,31 @@ final class SaveFlowTests: XCTestCase {
         XCTAssertTrue(app.buttons["Been, done"].waitForExistence(timeout: 3))
     }
 
+    func testCorrectPlaceAddressFromDetail() {
+        let app = launch(seeded: true)
+        tab(app, "Library")
+        let places = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Places,'")).firstMatch
+        XCTAssertTrue(places.waitForExistence(timeout: 5))
+        places.tap()
+        let place = card(app, "Café Azulejo")
+        for _ in 0..<6 where !place.isHittable { app.swipeUp() }
+        place.tap()
+        XCTAssertTrue(app.buttons["Directions"].waitForExistence(timeout: 5))
+        let fix = app.buttons["Fix place"]
+        for _ in 0..<3 where !fix.isHittable { app.swipeUp() }
+        fix.tap()
+        let city = app.textFields["City"]
+        XCTAssertTrue(city.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.textFields["Street address"].value as? String, "Rua de São Miguel")
+        city.tap()
+        city.typeText("Alfama")
+        app.navigationBars["Fix place"].buttons["Save"].tap()
+        let updated = app.staticTexts["Rua de São Miguel, Alfama, Lisboa, Portugal"]
+        XCTAssertTrue(updated.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.otherElements["Map of Café Azulejo"].exists, "A changed address should drop the previous pin")
+        XCTAssertTrue(app.buttons["Directions"].exists, "The corrected street still supports directions")
+    }
+
     func testPasteALinkThenUndo() {
         let app = launch(seeded: false)
         tab(app, "Library")

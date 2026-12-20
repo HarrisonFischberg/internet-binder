@@ -78,11 +78,11 @@ test('parsePrice: plain numbers are read whole (fixed in 1.4: ¥1200 used to rea
   assert.deepEqual(parsePrice('$12,345,678.90'), { amount: 12345678.9, currency: 'USD' });
 });
 
-test('parsePrice: Swiss apostrophe thousands', { todo: 'known limitation: CHF 1’200 reads as 1' }, () => {
+test('parsePrice: Swiss apostrophe thousands', () => {
   assert.deepEqual(parsePrice('CHF 1\u2019200'), { amount: 1200, currency: 'CHF' });
 });
 
-test('parsePrice: multi-buy text', { todo: 'known limitation: "2 for $10" reads as 2' }, () => {
+test('parsePrice: multi-buy text', () => {
   assert.equal(parsePrice('2 for $10').amount, 10);
 });
 

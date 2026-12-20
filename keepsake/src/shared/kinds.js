@@ -9,14 +9,14 @@
 //   workout { exercises: [{ name, sets, reps, durationSeconds, restSeconds }], durationMinutes, focus,
 //             source: 'page' | 'caption' | 'you' | 'ai' | 'ai-draft', drafted?: [field] }   (goals and check-ins: goals.js)
 //   place   { address, locality, region, postalCode, country, lat, lng, phone, cuisine, priceRange, hours: [string],
-//             category, source: 'page' | 'maps-link' | 'you' | 'ai' }
+//             category, website?, menuUrl?, source: 'page' | 'maps-link' | 'you' | 'ai' }
 //   drafted: the fields your AI provider wrote because the save didn't say (shown as "AI draft").
 //   video   { durationSeconds, channel, platform, publishedOn: 'YYYY-MM-DD', source: 'page' | 'you' }
 //   article { author, siteName, publishedOn: 'YYYY-MM-DD', wordCount, readingMinutes, source: 'page' | 'you' }
 //   media   { format: 'film' | 'series', year, director, runtimeMinutes, seasons, genres: [string], source: 'page' | 'you' }
 //   book    { author, year, pages, isbn, genres: [string], source: 'page' | 'you' }
 
-import { sanitizeText, tidyImportedText } from './util.js';
+import { sanitizeText, tidyImportedText, sanitizeUrl } from './util.js';
 
 export const KINDS = [
   { value: 'product', label: 'Product', plural: 'Products', done: 'Bought' },
@@ -134,12 +134,33 @@ const FOOD_INTL = /(?:^|[^\p{L}])(?:cucharadas?|cucharaditas?|tazas?|cuillères?
 const NOT_FOOD = /\b(?:reps?|rounds?|sets?|seconds?|secs?|minutes?|mins?|kettlebells?|dumbbells?|barbells?|times|days?|weeks?)\b/i;
 
 // An "Ingredients" heading: the caption really is a recipe, whatever else it lists.
-export const hasIngredientHeading = (text) => String(text || '').split(/\n+/).some((l) => INGREDIENT_HEAD.test(l.trim()));
+export const hasIngredientHeading = (text) => String(text || '').split(/\n+/).some((l) => INGREDIENT_HEAD.test(l.split(/[:：]/, 1)[0].trim()));
+
+// Shares can collapse an entire section onto a single line. Split only before
+// another amount or a numbered instruction. Keep '1 apple, peeled' intact.
+function recipeLines(text) {
+  const lines = [];
+  const sections = String(text || '').replace(/\r/g, '')
+    .replace(/[ \t](?=(?:ingredients?|method|steps?|instructions?|directions?)\s*[:：])/gi, '\n');
+  for (const raw of sections.split(/\n+/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const colon = line.search(/[:：]/);
+    const heading = colon < 0 ? '' : line.slice(0, colon);
+    const body = line.slice(colon + 1).trim();
+    if (body && INGREDIENT_HEAD.test(heading)) {
+      lines.push(heading, ...body.split(/[,;•]\s+(?=\d|[½¼¾⅓⅔])/u));
+    } else if (body && STEP_HEAD.test(heading)) {
+      lines.push(heading, ...body.split(/\s+(?=\d{1,2}[.)]\s+\p{L})/u));
+    } else lines.push(line);
+  }
+  return lines;
+}
 
 // Ingredients and steps written into a caption or description ("Ingredients:" … "Method:" …).
 // Returns null unless it finds at least two ingredient lines, so ordinary captions are left alone.
 export function recipeFromText(text) {
-  const lines = String(text || '').replace(/\r/g, '').split(/\n+/).map((l) => l.trim()).filter(Boolean);
+  const lines = recipeLines(text);
   if (lines.length < 3) return null;
   const ingredients = [];
   const steps = [];
@@ -150,6 +171,8 @@ export function recipeFromText(text) {
     const line = raw.replace(/^[•\-–*·▪︎◦✔️✅]+\s*/u, '').replace(/^\d+[.)]\s+/, (m) => (mode === 'step' ? '' : m)).trim();
     // Instagram spacer lines (".", "…", "⬇️") hold no words or numbers.
     if (!line || /^#\w/.test(line) || !/[\p{L}\p{N}]/u.test(line)) continue;
+    // Authors often skip the Method heading after a complete shopping list.
+    if (mode === 'ing' && ingredients.length >= 2 && /^(?:add|whisk|mix|preheat|stir|bake|simmer|combine|blend|boil|pour|heat)\s+(?:the|all|in|until|together|for|at|your|a|an)\b/i.test(line)) mode = 'step';
     if (mode === 'ing') ingredients.push(clean(line, 200));
     else if (mode === 'step') steps.push(clean(line.replace(/^\d+[.)]\s*/, ''), 600));
   }
@@ -203,7 +226,7 @@ export function workoutSignals(text) {
   return seen.size;
 }
 // A first line that names a workout ("Simple Beginner's Abs Workout", "Leg day finisher") counts double.
-const WORKOUT_TITLE = /\b(?:work ?outs?|routine|hiit|pilates|yoga flow|leg day|arm day|push day|pull day|abs burner|mobility flow|stretch(?:es|ing)? routine|full[- ]body)\b/i;
+const WORKOUT_TITLE = /\b(?:work ?outs?|hiit|pilates|yoga flow|leg day|arm day|push day|pull day|abs burner|mobility flow|stretch(?:es|ing)? routine|full[- ]body)\b/i;
 export const isWorkoutPost = (text) => {
   const t = String(text || '');
   const first = t.split('\n')[0].replace(AROUND_WORKOUT, ' ');
@@ -250,15 +273,19 @@ const INSTRUCTION = /^(?:attempt|try|do|don['’]?t|repeat|perform|complete|aim|
 const WHOLE_WORKOUT = /\b(?:work[- ]?outs?|routine|session|program(?:me)?|plan|challenge|class|training|circuit|day)\b/i;
 const NOT_EXERCISE = /^(?:rest|round|rounds|sets?|reps?|total|repeat|minutes?|mins?|seconds?|week|day|calories|kcal|g|kg|ml|cups?|tbsp|tsp)\b/i;
 
-function cleanExercise(e, { bare = false } = {}) {
-  const name = clean(String(e.name || '').replace(/\s*[:\-–—]\s*$/, ''), 60);
-  if (!name || name.length < 3 || NOT_EXERCISE.test(name) || !/[a-z]{3}/i.test(name)) return null;
-  // A sentence or an instruction ("Attempt 3 sets…", "This can also be done sitting. Repeat 5 times"), not a name.
-  if (name.split(/\s+/).length > 6 || /[.!?;]/.test(name) || INSTRUCTION.test(name) || WHOLE_WORKOUT.test(name)) return null;
-  // Part of a sentence ("Warm up for 5 minutes", "Hold it in 30s"), not an exercise name.
-  if (/\b(?:for|of|to|with|in|on|at|about|and|or|the|a|an|every|each|per|than|then|until|from|is|are|be|it)$/i.test(name)) return null;
+function cleanExercise(e, { bare = false, manual = false } = {}) {
+  // Extraction heuristics should never reject a name a person typed, in any language.
+  const name = manual ? sanitizeText(e.name, 60) : clean(String(e.name || '').replace(/\s*[:\-–—]\s*$/, ''), 60);
+  if (!name) return null;
+  if (!manual) {
+    if (name.length < 3 || NOT_EXERCISE.test(name) || !/[a-z]{3}/i.test(name)) return null;
+    // A sentence or an instruction ("Attempt 3 sets…", "This can also be done sitting. Repeat 5 times"), not a name.
+    if (name.split(/\s+/).length > 6 || /[.!?;]/.test(name) || INSTRUCTION.test(name) || WHOLE_WORKOUT.test(name)) return null;
+    // Part of a sentence ("Warm up for 5 minutes", "Hold it in 30s"), not an exercise name.
+    if (/\b(?:for|of|to|with|in|on|at|about|and|or|the|a|an|every|each|per|than|then|until|from|is|are|be|it)$/i.test(name)) return null;
+  }
   const n = (v, max) => (Number.isFinite(Number(v)) && Number(v) > 0 && Number(v) <= max ? Math.round(Number(v)) : null);
-  const out = { name: name.replace(/^./, (c) => c.toUpperCase()), sets: n(e.sets, 20), reps: n(e.reps, 500), durationSeconds: n(e.durationSeconds, 36000), restSeconds: n(e.restSeconds, 3600) };
+  const out = { name: manual ? name : name.replace(/^./, (c) => c.toUpperCase()), sets: n(e.sets, 20), reps: n(e.reps, 500), durationSeconds: n(e.durationSeconds, 36000), restSeconds: n(e.restSeconds, 3600) };
   if (out.durationSeconds) out.reps = null;
   // Ranges stay as written ("8–12 reps", "40–90 sec rest"); the lower number is the one goals use.
   const repsMax = out.reps ? n(e.repsMax, 500) : null;
@@ -266,7 +293,7 @@ function cleanExercise(e, { bare = false } = {}) {
   const restMax = out.restSeconds ? n(e.restMaxSeconds, 3600) : null;
   if (restMax && restMax > out.restSeconds) out.restMaxSeconds = restMax;
   // What the creator put in brackets after the name: muscles worked, or a variation.
-  const note = clean(e.note, 60);
+  const note = manual ? sanitizeText(e.note, 60) : clean(e.note, 60);
   if (note) out.note = note;
   // A name with no numbers is only kept where the numbers are given elsewhere ("3 sets, 8–12 reps
   // per exercise") or by the person.
@@ -337,7 +364,9 @@ function unflatten(text) {
 }
 
 export function workoutFromText(text, { source = 'caption' } = {}) {
-  const lines = unflatten(text).split(/\n+|\s+[|•]\s+/).map((l) => l.trim()).filter(Boolean);
+  // Split only before a fresh prescription, either “3×10 rows” or “rows 3×10”.
+  // Commas inside muscle notes such as “(shoulders, traps)” stay with the move.
+  const lines = unflatten(text).split(/\n+|\s+[|•]\s+|[,;][ \t]*(?=(?:\p{L}[\p{L} '-]{0,49} )?\d{1,2}[ \t]*[x×][ \t]*\d)/iu).map((l) => l.trim()).filter(Boolean);
   const exercises = [];
   let rounds = null;
   let restAll = null;
@@ -484,10 +513,23 @@ export function tidyStreet(s) {
   return t.replace(/^(\d{1,6}[a-z]?)\/\s+(?=\p{L})/u, '$1 ');
 }
 
+function placeLinks(site, menu) {
+  const url = (v) => {
+    const first = Array.isArray(v) ? v[0] : v;
+    return sanitizeUrl(typeof first === 'string' ? first : first?.url || first?.['@id']);
+  };
+  const website = url(site);
+  const menuUrl = url(menu);
+  return { ...(website ? { website } : {}), ...(menuUrl ? { menuUrl } : {}) };
+}
+
 export function placeFromSchema(node) {
   if (!node || typeof node !== 'object') return null;
   const a = Array.isArray(node.address) ? node.address[0] : node.address;
-  const addr = typeof a === 'string' ? { streetAddress: a } : a && typeof a === 'object' ? a : {};
+  const parsed = typeof a === 'string' ? addressFromLine(a) : null;
+  const addr = parsed?.address && parsed.region && STATE_POSTAL.test(parsed.region)
+    ? { streetAddress: parsed.address, addressLocality: parsed.locality, addressRegion: parsed.region, postalCode: parsed.postalCode, addressCountry: parsed.country }
+    : typeof a === 'string' ? { streetAddress: a } : a && typeof a === 'object' ? a : {};
   const geo = Array.isArray(node.geo) ? node.geo[0] : node.geo || {};
   const types = (Array.isArray(node['@type']) ? node['@type'] : [node['@type']]).map((t) => String(t || ''));
   const out = {
@@ -498,14 +540,15 @@ export function placeFromSchema(node) {
     country: clean(nameOf(addr.addressCountry), 60),
     lat: coord(geo.latitude, 90),
     lng: coord(geo.longitude, 180),
-    phone: clean(node.telephone, 40),
+    phone: clean(Array.isArray(node.telephone) ? node.telephone[0] : node.telephone, 40),
+    ...placeLinks(node.url, node.hasMenu || node.menu),
     cuisine: list(node.servesCuisine, 3, 40).join(', '),
     priceRange: clean(node.priceRange, 20),
     hours: hoursFrom(node.openingHoursSpecification, node.openingHours),
     category: clean(types.find((t) => !/^(?:LocalBusiness|Place|Organization|Thing)$/i.test(t)) || types[0] || '', 40).replace(/([a-z])([A-Z])/g, '$1 $2'),
     source: 'page',
   };
-  return out.address || out.locality || (out.lat !== null && out.lng !== null) ? out : null;
+  return out.address || out.locality || out.phone || out.hours.length || out.menuUrl || (out.lat !== null && out.lng !== null) ? out : null;
 }
 
 // A Google Maps or Apple Maps link -> the place's name and pin, read from the link itself (nothing fetched).
@@ -518,30 +561,33 @@ export function placeFromMapsUrl(url) {
   let lat = null;
   let lng = null;
   let address = '';
-  let locality = '';
-  let region = '';
-  if (/^(?:google\.[a-z.]+|maps\.google\.[a-z.]+)$/.test(host) && /^\/maps\b/.test(u.pathname)) {
+  const pair = /^-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?$/;
+  const param = (k) => (u.searchParams.get(k) || '').trim();
+  if (/^(?:maps\.)?google\.(?:com|[a-z]{2}|(?:co|com)\.[a-z]{2})$/.test(host) && (/^\/maps\b/.test(u.pathname) || host.startsWith('maps.google.'))) {
     const place = u.pathname.match(/\/maps\/place\/([^/@]+)/);
-    if (place) name = decodeURIComponent(place[1].replace(/\+/g, ' '));
-    const at = u.pathname.match(/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/);
-    const pin = u.pathname.match(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/); // the place itself, not the map's centre
-    const q = u.searchParams.get('query') || u.searchParams.get('q') || '';
+    try { name = place ? decodeURIComponent(place[1].replace(/\+/g, ' ')) : param('query') || param('q'); }
+    catch { return null; }
+    // @lat,lng is a camera position and can be miles from the business.
+    const pin = u.pathname.match(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/);
     if (pin) [lat, lng] = [pin[1], pin[2]];
-    else if (at) [lat, lng] = [at[1], at[2]];
-    else if (/^-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?$/.test(q)) [lat, lng] = q.split(',');
-    else if (!name && q) name = q;
-    // A search link with the address in it ("Top Pot Doughnuts 2124 5th Ave Seattle WA"): name, street, city.
-    if (q && !place) {
-      const split = splitNameAddress(q);
-      if (split) { name = split.name; address = split.address; locality = split.locality; region = split.region; }
-    }
+    const split = splitNameAddress(name);
+    if (split) { name = split.name; address = split.address; }
   } else if (host === 'maps.apple.com') {
-    name = u.searchParams.get('q') || u.searchParams.get('name') || '';
-    address = u.searchParams.get('address') || '';
-    const ll = u.searchParams.get('ll') || u.searchParams.get('coordinate') || u.searchParams.get('sll') || '';
-    if (/^-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?$/.test(ll)) [lat, lng] = ll.split(',');
+    name = param('name') || param('q');
+    address = param('address');
+    const ll = param('coordinate') || param('ll');
+    if (pair.test(ll)) [lat, lng] = ll.split(',');
   } else return null;
-  const out = { name: clean(name, 120), address: clean(address, 200), ...(locality ? { locality: clean(locality, 80) } : {}), ...(region ? { region: clean(region, 60) } : {}), lat: coord(lat, 90), lng: coord(lng, 180), source: 'maps-link' };
+  if (pair.test(name)) {
+    if (lat === null) [lat, lng] = name.split(',');
+    name = '';
+  }
+  if (looksLikeAddress(name) && (!address || address === name)) { address = name; name = ''; }
+  const parsed = addressFromLine(address);
+  // Keep unfamiliar formats intact instead of losing a unit, city or international postal code.
+  const fields = parsed?.address && STATE_POSTAL.test(parsed.region) && (!parsed.country || /^(?:usa|united states)$/i.test(parsed.country))
+    ? parsed : { address: clean(address, 200) };
+  const out = { name: clean(name, 120), ...fields, lat: coord(lat, 90), lng: coord(lng, 180), source: 'maps-link' };
   return out.name || out.address || (out.lat !== null && out.lng !== null) ? out : null;
 }
 
@@ -581,7 +627,10 @@ export function placeFromText(text) {
     s = s.replace(/^[^:\d]{0,50}\blocations?\s*:\s*/i, '');
     // The address on the next line ("📍 Randy's Donuts" / "186 Bleecker St, New York, NY").
     const next = (lines[i + 1] || '').trim();
-    if (!/,/.test(s) && !/\d/.test(s) && looksLikeAddress(next)) s = `${s}, ${next.replace(/[.;!]+$/, '')}`;
+    if (!/,/.test(s) && !looksLikeAddress(s) && looksLikeAddress(next)) s = `${s}, ${next.replace(/[.;!]+$/, '')}`;
+    // Addresses are often three lines on social shares. Accept only an explicit city/state line.
+    const area = (lines[i + (looksLikeAddress(next) ? 2 : 1)] || '').trim();
+    if (looksLikeAddress(s.split(/,\s*/).pop()) && CITY_STATE.test(area) && STATE_POSTAL.test(area.split(/,\s*/).pop())) s += ', ' + area;
     if (!s || s.length < 2 || /^https?:/i.test(s)) continue;
     let parts = s.split(/\s*(?:,|\||·|–|—)\s*/).map((x) => x.replace(/(?:\s*\.)+$/, '').trim()).filter(Boolean);
     // "📍 @shalomjapan, Brooklyn": the handle is the name, what follows is where.
@@ -604,7 +653,7 @@ export function placeFromText(text) {
     if (!name && own) name = nameFromHandle(own);
     const rest = addressOnly ? parts : parts.slice(1);
     const at = rest.findIndex(looksLikeAddress);
-    const where = at >= 0 ? addressFromLine(rest.slice(at).join(', ')) : null;
+    const where = at >= 0 ? addressFromLine(rest.slice(at).join(', ')) : STATE_POSTAL.test(rest[1] || '') ? addressFromLine(rest.join(', ')) : null;
     const after = at >= 0 ? [] : rest;
     const locality = where ? where.locality : clean(after[0] || '', 80);
     const regionRaw = where ? where.region : clean(after[1] || '', 60);
@@ -612,7 +661,7 @@ export function placeFromText(text) {
     let city = locality !== name && /^[\p{L} .'-]{2,40}$/u.test(locality) ? locality : '';
     // "Sonny's, Hollywood, Los Angeles": a second area that isn't a state is the city.
     if (region && !STATE_POSTAL.test(region) && !COUNTRY.test(region) && !new RegExp(`^(?:${US_STATE})$`, 'i').test(region)) [city, region] = [region, ''];
-    return { name, address: where ? where.address : '', locality: city, region, ...(where?.postalCode ? { postalCode: where.postalCode } : {}), ...(handle ? { handle } : {}) };
+    return { name, address: where ? where.address : '', locality: city, region, ...(where?.postalCode ? { postalCode: where.postalCode } : {}), ...(where?.country ? { country: where.country } : {}), ...(handle ? { handle } : {}) };
   }
   // No marker: an address written anywhere ("…cinnamon rolls 16051 dessau rd suite f Pflugerville, TX,78660").
   const any = src.match(new RegExp(`\\b\\d{2,6}[a-z]?\\s+(?:[\\p{L}\\p{N}.'-]+\\s){0,5}?(?:st|street|ave|avenue|rd|road|blvd|boulevard|ln|lane|dr|drive|way|pl|place|pkwy|parkway|hwy|highway)\\b\\.?(?:\\s+(?:suite|ste|apt|unit|#)\\.?\\s*[\\w-]{1,6})?[\\s,]+[\\p{L} .'-]{2,30},\\s*(?:${US_STATE})\\b(?:,?\\s*\\d{5})?`, 'iu'));
@@ -776,7 +825,8 @@ export function placeFromPost({ caption = '', location = '', place = null } = {}
     address: fromCaption?.address || (sameTag ? tag.address : '') || '',
     locality: fromCaption?.locality || (sameTag || cityOnly ? area[0] : '') || '',
     region: fromCaption?.region || (sameTag ? tag.region : '') || (sameTag || cityOnly ? area[1] : '') || '',
-    postalCode: sameTag ? tag.postalCode || '' : '',
+    country: fromCaption?.country || (sameTag ? tag.country || '' : ''),
+    postalCode: fromCaption?.postalCode || (sameTag ? tag.postalCode || '' : ''),
     lat: sameTag && Number.isFinite(tag.lat) ? tag.lat : null,
     lng: sameTag && Number.isFinite(tag.lng) ? tag.lng : null,
     source: 'page',
@@ -819,14 +869,15 @@ export function detailsForKind(kind, item = {}) {
     const caption = firstOf(placeFromText);
     const post = ig.location || ig.place ? placeFromPost({ caption: ig.caption || '', location: ig.location || '', place: ig.place || null }) : null;
     const fromText = caption && !post ? caption : post ? { ...post.details, name: post.name } : null;
-    details = { ...(keep || {}), ...(fromLink ? { lat: fromLink.lat, lng: fromLink.lng, address: fromLink.address || keep?.address || '' } : {}) };
-    for (const k of ['address', 'locality', 'region', 'postalCode']) if (fromText?.[k] && !details[k]) details[k] = fromText[k];
-    if (!fromLink && Number.isFinite(fromText?.lat) && Number.isFinite(fromText?.lng) && details.lat == null) [details.lat, details.lng] = [fromText.lat, fromText.lng];
+    details = { ...(keep || {}) };
+    const found = fromLink || fromText;
+    for (const k of ['address', 'locality', 'region', 'postalCode', 'country']) if (found?.[k] && !details[k]) details[k] = found[k];
+    if (Number.isFinite(found?.lat) && Number.isFinite(found?.lng) && details.lat == null) [details.lat, details.lng] = [found.lat, found.lng];
     if (!details.source) details.source = fromLink ? 'maps-link' : 'page';
     // No name anywhere: the street address stands in until a lookup or your AI provider names it.
     const name = fromLink?.name || fromText?.name || fromText?.address || '';
     // An Instagram post's title is its caption's first line: the place's name replaces it, unless you wrote it.
-    if (name && (genericTitle(item.title) || (item.type === 'instagram' && !(item.userFields || []).includes('title')))) title = name;
+    if (name && !(item.userFields || []).includes('title') && (genericTitle(item.title) || item.type === 'instagram' || item.title === item.url)) title = name;
     // A site's home page title ("Home | Saigon Sandwich"): the site's name.
     else if (!name && /^(?:home|welcome|index)\s*[|–—-]\s*\S/i.test(String(item.title || ''))) title = clean(String(item.title).replace(/^(?:home|welcome|index)\s*[|–—-]\s*/i, ''), 120);
   } else if (kind === 'video') details = keep || videoFromCapture({}, item.url || '');
@@ -856,14 +907,7 @@ function splitNameAddress(q) {
   const s = String(q).replace(/\s+/g, ' ').trim();
   const m = s.match(/^(.+?\D)[,\s]+(\d{1,6}[a-z]?\s+.+)$/i);
   if (!m) return null;
-  const rest = m[2].replace(/,/g, ' ').replace(/\s+/g, ' ').trim();
-  const words = rest.split(' ');
-  const at = words.findIndex((w, i) => i > 0 && STREET.test(w));
-  if (at < 0) return null;
-  const address = words.slice(0, at + 1).join(' ');
-  const tail = words.slice(at + 1).filter((w) => !/^\d{5}(?:-\d{4})?$/.test(w));
-  const region = tail.length > 1 && /^[A-Z]{2}$/.test(tail[tail.length - 1]) ? tail.pop() : '';
-  return { name: m[1].replace(/[,\s]+$/, ''), address, locality: tail.join(' '), region };
+  return looksLikeAddress(m[2]) ? { name: m[1].replace(/[,\s]+$/, ''), address: m[2] } : null;
 }
 
 // One line for the address ("12 High St, London E1 6AN").
@@ -1049,7 +1093,7 @@ export function bookFromSchema(node) {
 
 // 'ai': read by your AI provider from the post, page or links; 'ai-draft': mostly written by it.
 // 'web': the post never wrote its recipe down, so your provider found a close one online (basedOn says where).
-const RECIPE_SOURCES = ['page', 'caption', 'you', 'ai', 'ai-draft', 'web'];
+const RECIPE_SOURCES = ['page', 'caption', 'screenshot', 'you', 'ai', 'ai-draft', 'web'];
 // The page a 'web' recipe came from: https only, so the card's link is always one that opens.
 function basedOnOf(v) {
   if (!v || typeof v !== 'object') return {};
@@ -1061,7 +1105,7 @@ function basedOnOf(v) {
     return {};
   }
 }
-const WORKOUT_SOURCES = ['page', 'caption', 'you', 'ai', 'ai-draft'];
+const WORKOUT_SOURCES = ['page', 'caption', 'screenshot', 'you', 'ai', 'ai-draft'];
 const PLACE_SOURCES = ['page', 'maps-link', 'you', 'ai'];
 // Fields your AI provider drafted because the save didn't say (the recipe or routine is in the video).
 const DRAFTABLE = { recipe: ['ingredients', 'steps', 'yield', 'totalMinutes', 'prepMinutes', 'cookMinutes'], workout: ['exercises', 'durationMinutes'] };
@@ -1097,6 +1141,12 @@ function cleanLookup(v) {
   return { source: v.source, url, ...(v.approximate === true ? { approximate: true } : {}), ...(by.length ? { verifiedBy: by } : {}), ...(at ? { at } : {}) };
 }
 
+function screenshotFields(details, allowed) {
+  if (!Array.isArray(details.screenshotFields)) return {};
+  const fields = allowed.filter((key) => details.screenshotFields.includes(key));
+  return fields.length ? { screenshotFields: fields } : {};
+}
+
 export function sanitizeDetails(kind, details) {
   if (!details || typeof details !== 'object') return {};
   if (kind === 'recipe') {
@@ -1112,18 +1162,20 @@ export function sanitizeDetails(kind, details) {
       category: clean(details.category, 80),
       author: clean(details.author, 80),
       source: RECIPE_SOURCES.includes(details.source) ? details.source : 'you',
+      ...screenshotFields(details, ['ingredients', 'steps']),
       ...draftedOf('recipe', details),
       ...basedOnOf(details.basedOn),
     };
   }
   if (kind === 'workout') {
-    const exercises = (Array.isArray(details.exercises) ? details.exercises : []).slice(0, 40).map((e) => (e && typeof e === 'object' ? cleanExercise(e, { bare: true }) : null)).filter(Boolean);
+    const exercises = (Array.isArray(details.exercises) ? details.exercises : []).slice(0, 40).map((e) => (e && typeof e === 'object' ? cleanExercise(e, { bare: true, manual: details.source === 'you' }) : null)).filter(Boolean);
     const mins = Number(details.durationMinutes);
     return {
       exercises,
       durationMinutes: Number.isFinite(mins) && mins > 0 && mins < 1440 ? Math.round(mins) : null,
       focus: clean(details.focus, 60),
       source: WORKOUT_SOURCES.includes(details.source) ? details.source : 'you',
+      ...screenshotFields(details, ['exercises']),
       ...draftedOf('workout', details),
     };
   }
@@ -1141,6 +1193,7 @@ export function sanitizeDetails(kind, details) {
       priceRange: clean(details.priceRange, 20),
       hours: list(details.hours, 14, 80),
       category: clean(details.category, 40),
+      ...placeLinks(details.website, details.menuUrl),
       source: PLACE_SOURCES.includes(details.source) ? details.source : 'you',
       ...(cleanLookup(details.lookup) ? { lookup: cleanLookup(details.lookup) } : {}),
     };
@@ -1205,7 +1258,8 @@ export function sanitizeDetails(kind, details) {
       shopTitle: clean(details.shopTitle, 200),
       shopDescription: clean(details.shopDescription, 1200),
       availability: ['in_stock', 'out_of_stock'].includes(details.availability) ? details.availability : '',
-      source: ['page', 'ai', 'you'].includes(details.source) ? details.source : 'you',
+      source: ['page', 'ai', 'you', 'screenshot'].includes(details.source) ? details.source : 'you',
+      ...screenshotFields(details, ['price']),
     };
     const blank = (v) => v === '' || (Array.isArray(v) && !v.length);
     return Object.entries(out).some(([k, v]) => k !== 'source' && !blank(v)) ? out : {};
@@ -1252,7 +1306,7 @@ export function kindFromSchemaTypes(types) {
   if (t.some((x) => ['product', 'productgroup', 'individualproduct', 'productmodel'].includes(x))) return 'product';
   if (t.some((x) => ['restaurant', 'foodestablishment', 'cafeorcoffeeshop', 'bakery', 'barorpub', 'icecreamshop', 'fastfoodrestaurant', 'winery', 'brewery', 'localbusiness', 'touristattraction', 'touristdestination',
     'museum', 'park', 'lodgingbusiness', 'hotel', 'hairsalon', 'beautysalon', 'nailsalon', 'dayspa', 'healthandbeautybusiness', 'healthclub', 'exercisegym', 'sportsactivitylocation', 'store', 'clothingstore',
-    'sportinggoodsstore', 'bikestore', 'bookstore', 'shoestore', 'shoppingcenter', 'movietheater', 'nightclub', 'entertainmentbusiness', 'zoo', 'aquarium', 'amusementpark', 'artgallery'].includes(x))) return 'place';
+    'sportinggoodsstore', 'bikestore', 'bookstore', 'shoestore', 'shoppingcenter', 'movietheater', 'nightclub', 'entertainmentbusiness', 'zoo', 'aquarium', 'amusementpark', 'artgallery', 'trail', 'hikingtrail', 'campground', 'skiresort', 'grocerystore', 'conveniencestore', 'electronicsstore', 'hardwarestore', 'furniturestore', 'liquorstore', 'petstore'].includes(x))) return 'place';
   if (t.some((x) => ['movie', 'tvseries'].includes(x))) return 'media';
   if (t.some((x) => x === 'book')) return 'book';
   if (t.some((x) => ['exerciseplan', 'physicalactivity', 'exerciseaction'].includes(x))) return 'workout';

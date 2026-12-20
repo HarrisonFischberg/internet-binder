@@ -20,6 +20,16 @@ public enum ImageCapture {
     /// A budget of pixels, not a longest side, so a long stitched screenshot keeps its width and stays legible.
     public static let maxPixels: Double = 6_000_000
 
+    /// Supplement a link without storing the attached photo or copying its full text into the save.
+    public static func ocr(from image: UIImage) async -> [String: Any]? {
+        let lines = await recognizeLines(in: image)
+        return lines.isEmpty ? nil : payload(lines)
+    }
+
+    private static func payload(_ lines: [Line]) -> [String: Any] {
+        ["lines": lines.map { ["text": $0.text, "x": $0.x, "y": $0.y, "w": $0.w, "h": $0.h] as [String: Any] }]
+    }
+
     /// The product to save. The title and description are the plain reading (first line, all of it); the
     /// shared rules replace them with what `ocr` says once they've set the furniture aside.
     public static func product(from image: UIImage) async -> [String: Any] {
@@ -27,7 +37,7 @@ public enum ImageCapture {
         var p: [String: Any] = ["sparse": true, "title": lines.first.map { String($0.text.prefix(120)) } ?? "Picture"]
         if !lines.isEmpty {
             p["description"] = String(lines.map(\.text).joined(separator: "\n").prefix(2200))
-            p["ocr"] = ["lines": lines.map { ["text": $0.text, "x": $0.x, "y": $0.y, "w": $0.w, "h": $0.h] as [String: Any] }]
+            p["ocr"] = payload(lines)
         }
         if let thumb = dataURL(image) { p["image"] = thumb; p["images"] = [thumb] }
         return p

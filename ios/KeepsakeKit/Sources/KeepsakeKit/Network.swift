@@ -41,7 +41,12 @@ extension NetworkTransport {
     }
 }
 
-public struct URLSessionTransport: NetworkTransport {
+/// URLSession follows HTTP redirects. A short map link often names the pin only in the final URL.
+protocol PageTransport: NetworkTransport {
+    func page(_ request: URLRequest, limit: Int) async throws -> (status: Int, body: Data, url: URL?)?
+}
+
+public struct URLSessionTransport: PageTransport {
     let session: URLSession
     public init() {
         let config = URLSessionConfiguration.ephemeral
@@ -56,6 +61,10 @@ public struct URLSessionTransport: NetworkTransport {
         return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
     }
     public func send(_ request: URLRequest, limit: Int) async throws -> (status: Int, body: Data)? {
+        guard let result = try await page(request, limit: limit) else { return nil }
+        return (result.status, result.body)
+    }
+    func page(_ request: URLRequest, limit: Int) async throws -> (status: Int, body: Data, url: URL?)? {
         let (bytes, response) = try await session.bytes(for: request)
         // A big file (a video the AI's search found) is never downloaded just to be thrown away.
         if response.expectedContentLength > Int64(limit) { bytes.task.cancel(); return nil }
@@ -64,6 +73,6 @@ public struct URLSessionTransport: NetworkTransport {
             data.append(byte)
             if data.count > limit { bytes.task.cancel(); return nil }
         }
-        return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, data, response.url)
     }
 }

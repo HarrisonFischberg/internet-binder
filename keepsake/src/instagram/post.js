@@ -109,26 +109,37 @@ function fromScripts(scripts, shortcode = '') {
     const num = (v) => (v === null || v === undefined || v === '' ? null : Number(v));
     return { name: loc.name, address: loc.address || a.street_address || '', city: loc.city || a.city_name || '', region: a.region_name || '', postalCode: a.zip_code || '', lat: num(loc.lat), lng: num(loc.lng) };
   };
-  for (const s of scripts) {
-    const data = parseJsonLoose(s.text);
+  // A grid, suggestions and the shared post can be in different scripts. Select the
+  // matching record before reading ANY fields, including images and shopping tags.
+  const matches = [];
+  const fallback = [];
+  for (const script of scripts) {
+    const data = parseJsonLoose(script.text);
     if (!data) continue;
-    // The page's data can hold several posts (the grid you came from, suggestions): the one whose code
-    // is this post's shortcode wins.
-    if (shortcode) {
-      const own = deepFind(data, (o) => (o.code === shortcode || o.shortcode === shortcode) && ('caption' in o || 'edge_media_to_caption' in o || 'location' in o), [])[0];
-      if (own) {
-        const cap = own.caption?.text || own.edge_media_to_caption?.edges?.[0]?.node?.text || '';
-        if (cap && !out.caption) out.caption = String(cap);
-        if (own.location?.name && !out.location) {
-          out.location = String(own.location.name);
-          out.place = placeOf(own.location);
-        }
-        const user = own.owner?.username || own.user?.username || '';
-        if (user && !out.creator) out.creator = String(user);
+    const posts = shortcode ? deepFind(data, (o) => (o.code || o.shortcode) &&
+      ('caption' in o || 'edge_media_to_caption' in o || 'location' in o || 'product_tags' in o ||
+       'display_url' in o || 'image_versions2' in o), []) : [];
+    for (const post of posts) {
+      if (post.code === shortcode || post.shortcode === shortcode) {
+        fallback.length = 0;
+        matches.push({ data: post });
       }
     }
+    if (!posts.length && !matches.length) fallback.push({ data, type: script.type });
+  }
+  for (const { data, type } of matches.length ? matches : fallback) {
+    if (matches.length) {
+      const cap = typeof data.caption === 'string' ? data.caption : data.caption?.text || data.edge_media_to_caption?.edges?.[0]?.node?.text || '';
+      if (cap && !out.caption) out.caption = String(cap);
+      if (data.location?.name && !out.location) {
+        out.location = String(data.location.name);
+        out.place = placeOf(data.location);
+      }
+      const user = data.owner?.username || data.user?.username || '';
+      if (user && !out.creator) out.creator = String(user);
+    }
     // LD+JSON: VideoObject / ImageObject with author.identifier
-    if (s.type === 'application/ld+json') {
+    if (type === 'application/ld+json') {
       const nodes = deepFind(data, (o) => typeof o['@type'] === 'string' && /Video|Image|Social|Article/i.test(o['@type']), []);
       for (const n of nodes) {
         const cap = n.articleBody || n.caption || n.description || '';
@@ -141,7 +152,7 @@ function fromScripts(scripts, shortcode = '') {
       continue;
     }
     // Instagram's own JSON: caption.text, owner.username, taken_at, image_versions2, product_tags
-    if (!out.caption) {
+    if (!out.caption && !matches.length) {
       const caps = deepFind(data, (o) => typeof o.text === 'string' && o.text.length > 0 && ('created_at' in o || 'pk' in o || 'user' in o || 'id' in o) && !('username' in o), []);
       const best = caps.sort((a, b) => b.text.length - a.text.length)[0];
       if (best) out.caption = best.text;
@@ -151,7 +162,7 @@ function fromScripts(scripts, shortcode = '') {
         if (e) out.caption = String(e);
       }
     }
-    if (!out.creator) {
+    if (!out.creator && !matches.length) {
       const owners = deepFind(data, (o) => o.owner && typeof o.owner === 'object' && typeof o.owner.username === 'string', []);
       if (owners[0]) out.creator = owners[0].owner.username;
       else {
@@ -159,27 +170,31 @@ function fromScripts(scripts, shortcode = '') {
         if (users[0]) out.creator = users[0].user.username;
       }
     }
+    // Nested recommendations and comments are not part of the selected post.
+    const media = matches.length ? [data, ...(Array.isArray(data.carousel_media) ? data.carousel_media : []),
+      ...(Array.isArray(data.edge_sidecar_to_children?.edges) ? data.edge_sidecar_to_children.edges.map((e) => e?.node) : [])].filter(Boolean) : null;
+    const readMedia = (predicate) => media ? media.filter(predicate) : deepFind(data, predicate, []);
     if (!out.postedAt) {
-      const times = deepFind(data, (o) => typeof o.taken_at === 'number' || typeof o.taken_at_timestamp === 'number', []);
+      const times = readMedia((o) => typeof o.taken_at === 'number' || typeof o.taken_at_timestamp === 'number');
       const t = times[0]?.taken_at ?? times[0]?.taken_at_timestamp;
-      if (t) out.postedAt = new Date(t * 1000).toISOString();
+      if (t && Number.isFinite(new Date(t * 1000).getTime())) out.postedAt = new Date(t * 1000).toISOString();
     }
     if (!out.image) {
-      const imgs = deepFind(data, (o) => Array.isArray(o.image_versions2?.candidates) || typeof o.display_url === 'string', []);
+      const imgs = readMedia((o) => Array.isArray(o.image_versions2?.candidates) || typeof o.display_url === 'string');
       const first = imgs[0];
       if (first) out.image = first.display_url || first.image_versions2?.candidates?.[0]?.url || '';
     }
-    if (!out.location) {
+    if (!out.location && !matches.length) {
       const locs = deepFind(data, (o) => o.location && typeof o.location === 'object' && typeof o.location.name === 'string', []);
       if (locs[0]) {
         out.location = locs[0].location.name;
         out.place = placeOf(locs[0].location);
       }
     }
-    const tags = deepFind(data, (o) => Array.isArray(o.product_tags) && o.product_tags.length, []);
+    const tags = readMedia((o) => Array.isArray(o.product_tags) && o.product_tags.length);
     for (const holder of tags) {
       for (const tag of holder.product_tags) {
-        const p = tag.product || tag.product_item || tag;
+        const p = tag?.product || tag?.product_item || tag;
         if (!p || typeof p !== 'object') continue;
         const name = p.name || p.title || '';
         if (!name) continue;

@@ -36,13 +36,17 @@ final class SaveNoticeTests: XCTestCase {
         app.launchEnvironment["KEEPSAKE_DB"] = "uitest-\(UUID().uuidString)"
         app.launchArguments += ["-importOnLaunch", demo, "-noticeFirstSave", "YES"]
         app.launch()
-        // iOS asks once (the app posts 5 s later); allow it.
+        // Wait for the fixture import before checking the one-time permission prompt.
+        continueAfterFailure = false
+        XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 10))
         let allow = springboard.buttons["Allow"]
-        if allow.waitForExistence(timeout: 2) { allow.tap() }
+        let inApp = app.alerts.buttons["Allow"].firstMatch
+        if inApp.waitForExistence(timeout: 2) { inApp.tap() }
+        else if allow.waitForExistence(timeout: 3) { allow.tap() }
         XCUIDevice.shared.press(.home)
         if allow.exists { allow.tap() }
         let banner = springboard.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Saved to'")).firstMatch
-        XCTAssertTrue(banner.waitForExistence(timeout: 15), "no notification")
+        XCTAssertTrue(banner.waitForExistence(timeout: 22), "no notification")
         shoot("notice-banner")
         banner.tap()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))

@@ -42,7 +42,9 @@ final class SelectionTests: XCTestCase {
         let app = launch()
         openRecipes(app)
         app.buttons["Select"].tap()
-        app.buttons["Select all"].tap()
+        let all = app.buttons["Select all"]
+        XCTAssertTrue(all.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        all.tap()
         XCTAssertTrue(app.staticTexts["2 saves selected"].waitForExistence(timeout: 2))
         app.buttons["Move 2 to Trash"].tap()
         XCTAssertTrue(app.staticTexts["Moved 2 saves to Trash"].waitForExistence(timeout: 5))
@@ -100,7 +102,7 @@ final class SelectionTests: XCTestCase {
         let app = launch()
         openRecipes(app)
         card(app, "Brown butter pasta").tap()
-        let bar = app.navigationBars["Edit"]
+        let bar = app.navigationBars["Edit recipe"]
         func openEdit() {
             app.buttons["More"].firstMatch.tap()
             app.buttons["Edit"].firstMatch.tap()

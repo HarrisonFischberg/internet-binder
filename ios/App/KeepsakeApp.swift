@@ -495,9 +495,8 @@ struct SaveIndex {
             // A place's name, area and pin too, so Places redraws as Find on the map pins them.
             if s.kind == "place" {
                 places.combine(s.title)
-                places.combine(s.details?["locality"]?.string)
-                places.combine(s.details?["region"]?.string)
-                places.combine(s.details?["lat"]?.number)
+                places.combine(s.details)
+                places.combine(s.placeChoices)
             }
         }
         placesKey = places.finalize()
