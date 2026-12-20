@@ -248,36 +248,40 @@ struct PlacesScreen: View {
     // MARK: review
 
     private var review: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                if waiting == 0 {
-                    EmptyNote(symbol: "checkmark.circle", text: "Every place has a name and a state.")
-                } else if hits != nil && reviewList.isEmpty {
-                    EmptyNote(symbol: "magnifyingglass", text: "No places waiting in Review match “\(query.trimmingCharacters(in: .whitespaces))”.")
-                }
-                ForEach(reviewList, id: \.item.id) { w in
-                    if selecting {
-                        let on = selected.contains(w.item.id)
-                        Button {
-                            Haptic.checked()
-                            if on { selected.remove(w.item.id) } else { selected.insert(w.item.id) }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(w.item.title).font(KSFont.name(.headline)).foregroundStyle(t.ink).lineLimit(2)
-                                Text(Self.reasonLine(w)).font(.footnote).foregroundStyle(t.stamp)
-                            }
-                            .padding(14).padding(.trailing, 44).frame(maxWidth: .infinity, alignment: .leading).ksSurface()
-                            .selectionCheck(on, alignment: .trailing)
+        // Native list swipes let the scroll view arbitrate vertical drags before a card activates.
+        List {
+            if waiting == 0 {
+                EmptyNote(symbol: "checkmark.circle", text: "Every place has a name and a state.")
+            } else if hits != nil && reviewList.isEmpty {
+                EmptyNote(symbol: "magnifyingglass", text: "No places waiting in Review match “\(query.trimmingCharacters(in: .whitespaces))”.")
+            }
+            ForEach(reviewList, id: \.item.id) { w in
+                if selecting {
+                    let on = selected.contains(w.item.id)
+                    Button {
+                        Haptic.checked()
+                        if on { selected.remove(w.item.id) } else { selected.insert(w.item.id) }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(w.item.title).font(KSFont.name(.headline)).foregroundStyle(t.ink).lineLimit(2)
+                            Text(Self.reasonLine(w)).font(.footnote).foregroundStyle(t.stamp)
                         }
-                        .buttonStyle(PressStyle())
-                        .accessibilityLabel(w.item.title)
-                    } else {
-                        reviewRow(w)
+                        .padding(14).padding(.trailing, 44).frame(maxWidth: .infinity, alignment: .leading).ksSurface()
+                        .selectionCheck(on, alignment: .trailing)
                     }
+                    .buttonStyle(PressStyle())
+                    .accessibilityLabel(w.item.title)
+                } else {
+                    reviewRow(w)
                 }
             }
-            .padding(.horizontal, 20).padding(.bottom, selecting ? 140 : 40)
+            .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .contentMargins(.bottom, selecting ? 140 : 40, for: .scrollContent)
         .clearsTabBar()
         .scrollDismissesKeyboard(.immediately)
     }
@@ -306,7 +310,9 @@ struct PlacesScreen: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(PressStyle())
+            .navigationLinkIndicatorVisibility(.hidden)
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("placeReviewCard")
             .accessibilityHint("Opens the save")
             // The places it could be come first: picking one is what this card is waiting for.
             if let choices = w.choices, !choices.isEmpty { choiceList(choices, place: w.item) }
@@ -321,7 +327,12 @@ struct PlacesScreen: View {
         }
         .padding(14).ksSurface()
         .contextMenu { SaveMenu(save: save) { startSelecting(w.item.id) } }
-        .swipeToDelete { Task { await model.trash(save) } }
+        .swipeActions(edge: .trailing) {
+            Button("Delete", systemImage: "trash", role: .destructive) {
+                Task { await model.trash(save) }
+            }
+            .accessibilityLabel("Move to Trash")
+        }
     }
 
     private func reviewThumb(_ save: Save) -> some View {
@@ -887,8 +898,7 @@ extension LibraryModel {
     /// wasn't found, is looked for again the next time you tap it (a place you changed, that is).
     func findOnMap(_ ids: [String], review: Bool = false) async {
         guard let lib = library, !ids.isEmpty, aiRun == nil else { return }
-        aiRun = AIRun(done: 0, total: ids.count, mapping: true)
-        workEnd = nil
+        beginAIWork(AIRun(done: 0, total: ids.count, mapping: true))
         if ids.count > 1 {
             BackgroundWork.shared.begin("map", title: "Finding your places", subtitle: "0 of \(ids.count)", total: ids.count) { [weak self] in
                 self?.aiRun?.cutOff = true
@@ -897,7 +907,7 @@ extension LibraryModel {
         }
         var pinned = 0, choose = 0, unclear = 0
         defer {
-            if let run = aiRun, run.total > 1 {
+            if let run = aiRun {
                 endWork(run, summary: Self.mapSummary(pinned: pinned, choose: choose, unclear: unclear), rest: review ? "Tap Fix with AI in Places Review to try again." : "Tap Find on the map to carry on.")
             }
             aiRun = nil

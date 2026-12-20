@@ -295,13 +295,11 @@ extension LibraryModel {
     /// Fix with AI for any saves (one, a collection, a Lifestyle view, everything): your provider reads each
     /// again, a product from its picture and its shop page, and a save in Review is filed when it's sure.
     /// A few at a time, so the bar at the bottom can count and Stop works. One Undo takes back the whole run.
-    /// `screen` opens the progress screen (Fix everything). More than one save keeps going when you leave
+    /// More than one save keeps going when you leave
     /// the app (BackgroundWork); what iOS cuts off waits under "Finish fixing" on Home.
-    func fixWithAI(_ saves: [Save], screen: Bool = false, mapPlaces: Bool = false) async {
+    func fixWithAI(_ saves: [Save], mapPlaces: Bool = false) async {
         guard let lib = library, !saves.isEmpty, aiRun == nil else { return }
-        aiRun = AIRun(done: 0, total: saves.count)
-        workEnd = nil
-        if screen { workShowing = true }
+        beginAIWork(AIRun(done: 0, total: saves.count))
         let titles = Dictionary(saves.map { ($0.id, $0.title) }, uniquingKeysWith: { a, _ in a })
         if saves.count > 1 {
             BackgroundWork.shared.begin("fix", title: "Fixing saves with AI", subtitle: "0 of \(saves.count)", total: saves.count) { [weak self] in
@@ -314,9 +312,9 @@ extension LibraryModel {
         var filed: [AIFixReport.Filed] = []
         // Runs before aiRun is cleared: the progress screen's ending, from the toast below.
         defer {
-            if let run = aiRun, run.total > 1 {
+            if let run = aiRun {
                 let did = "Checked \(run.done) of \(run.total)" + (changed > 0 ? ", updated \(changed)" : "") + (filed.isEmpty ? "." : ", filed \(filed.count) into collections.")
-                endWork(run, summary: did, rest: run.cutOff ? "Home offers to finish the rest." : "The rest are as they were.")
+                endWork(run, summary: run.total == 1 ? (toast?.text ?? did) : did, rest: run.cutOff ? "Home offers to finish the rest." : "The rest are as they were.")
             }
         }
         var logIds: [String] = []
@@ -387,11 +385,9 @@ extension LibraryModel {
     /// themselves; this reads them when you ask, one at a time. When your provider says to slow down (429,
     /// overloaded, a timeout) it waits, doubling each time, and tries again; a bad key or no credit stops it.
     /// Pause stops after the save it's on; what's left stays waiting, so running it again resumes.
-    func runAIOnImported(_ saves: [Save], screen: Bool = true) async {
+    func runAIOnImported(_ saves: [Save]) async {
         guard let lib = library, !saves.isEmpty, aiRun == nil else { return }
-        aiRun = AIRun(done: 0, total: saves.count, imported: true)
-        workEnd = nil
-        if screen { workShowing = true }
+        beginAIWork(AIRun(done: 0, total: saves.count, imported: true))
         if saves.count > 1 {
             // What iOS cuts off stays waiting (needsAi), so running it again carries on.
             BackgroundWork.shared.begin("imported", title: "Reading imported saves", subtitle: "0 of \(saves.count)", total: saves.count) { [weak self] in
@@ -402,7 +398,7 @@ extension LibraryModel {
         defer { aiRun = nil; BackgroundWork.shared.end("imported", success: true) }
         var changed = 0, failed = 0, busy = 0, readCount = 0
         defer {
-            if let run = aiRun, run.total > 1 {
+            if let run = aiRun {
                 endWork(run, summary: "Read \(readCount) of \(run.total)" + (changed > 0 ? ", updated \(changed)." : "."), rest: "The rest stay waiting: run it again to carry on.")
             }
         }
@@ -493,7 +489,7 @@ struct FinishFixingButton: View {
         if !saves.isEmpty {
             HStack(spacing: 4) {
                 Button("Finish fixing \(saves.count) \(saves.count == 1 ? "save" : "saves") with AI", systemImage: "sparkles") {
-                    Task { await model.fixWithAI(saves, screen: true, mapPlaces: AIFixLeft.mapPlaces) }
+                    Task { await model.fixWithAI(saves, mapPlaces: AIFixLeft.mapPlaces) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Button("Not now", systemImage: "xmark") { model.aiFixLeft = [] }
@@ -539,9 +535,9 @@ struct AIRunBar: View {
 
     var body: some View {
         ZStack {
-            if let run = model.aiRun {
+            if !model.workShowing, let run = model.aiRun {
                 HStack(spacing: 12) {
-                    Button { if run.total > 1 { model.workShowing = true } } label: {
+                    Button { model.workShowing = true } label: {
                         HStack(spacing: 12) {
                             ProgressView(value: Double(run.done), total: Double(max(run.total, 1)))
                                 .progressViewStyle(.circular).controlSize(.small).tint(t.ink)
@@ -553,8 +549,7 @@ struct AIRunBar: View {
                         .frame(minHeight: 44).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(run.total == 1)
-                    .accessibilityHint(run.total > 1 ? "Shows the progress screen." : "")
+                    .accessibilityHint("Shows the progress screen.")
                     .accessibilityIdentifier("aiRunBar")
                     if run.total > 1 && !run.stopping {
                         Button(run.imported ? "Pause" : "Stop") { model.aiRun?.stopping = true }
@@ -565,7 +560,7 @@ struct AIRunBar: View {
                 .ksSurface(radius: 24)
                 .transition(reduce ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 .accessibilityElement(children: .contain)
-            } else if let run = model.syncRun {
+            } else if !model.workShowing, let run = model.syncRun {
                 Button { model.workShowing = true } label: {
                     HStack(spacing: 12) {
                         ProgressView(value: Double(run.done), total: Double(max(run.total, 1)))
