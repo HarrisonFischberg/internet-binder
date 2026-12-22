@@ -89,8 +89,8 @@ Internet Binder has no server, no account, no analytics and no advertising. It c
 
 A shared link is saved first and read after. If the share sheet closes before that read finishes, or nothing
 answers (no connection, say), the app reads the link the next time it is open: the same request to the same site,
-under the same settings, up to six times over about a day. Until then the link and the text shared with it are
-also kept in Internet Binder's storage on this device, and are removed once the save is finished or deleted.
+under the same settings, up to six times over about a day and a half. Until then the link and what was shared with it (from
+Safari, its reading of the page) are also kept in Internet Binder's storage on this device, and are removed once the save is finished, undone or gone from the Trash.
 
 The app has no list of every site it may contact. Only the requests for your AI provider (the provider's own
 address, or the https address you entered as a custom base URL) and for Lookups are checked against a list built

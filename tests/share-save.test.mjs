@@ -92,6 +92,8 @@ for (const [mode, settings] of AI) {
       const [a, b] = [await one.item(direct.item.id), await two.item(first.item.id)];
       assert.equal(b.id, first.item.id, `${name}: same save`);
       assert.equal(b.createdAt, first.item.createdAt, `${name}: saved when it was shared`);
+      // One step has nothing to call it; two steps keep the name it was first saved under.
+      if (a.title === 'Untitled item') { assert.equal(b.title, first.item.title, name); a.title = b.title; }
       assert.deepEqual(view(b, nb), view(a, na), name);
       const cls = (r, n) => { const { collectionId, alternatives = [], ...c } = r.classification; return { ...c, to: n.get(collectionId) ?? null, alternatives: alternatives.map((x) => ({ ...x, collectionId: n.get(x.collectionId) ?? null })) }; };
       assert.deepEqual(cls(last, nb), cls(direct, na), `${name}: classification`);
@@ -266,4 +268,49 @@ test('saves from before this are never read again', async () => {
   await lib.call('capture', [link(IG, { isInstagram: true, igRead: 'none' }), OPTIONS]);
   assert.equal(await lib.call('waiting.claim'), null);
   assert.equal(await lib.call('waiting.soon'), -1);
+});
+
+test('another device already had the link: iCloud keeps one save, and it is still read', async () => {
+  for (const by of ['finish', 'claim']) {
+    const lib = await library();
+    const { item } = await lib.begin(link(IG, { isInstagram: true }));
+    // SyncDedupe.swift: the other device's id stays, with this one's (newer) bare fields.
+    const row = lib.db.prepare('SELECT body FROM item WHERE key = ?').get(item.id);
+    await lib.call('store.deleteForever', [[item.id]]);
+    assert.equal(lib.native.db.put('items', JSON.stringify([[JSON.stringify({ ...JSON.parse(row.body), id: 'other-device' }), null]])), '');
+    let id = item.id;
+    if (by === 'claim') {
+      lib.pass();
+      await lib.call('waiting.claim');
+      id = (await lib.call('waiting.claim')).id;
+      assert.equal(id, 'other-device');
+    }
+    const done = await lib.finish(id, ig(RECIPE));
+    assert.deepEqual([done.item.id, done.item.kind, lib.notes().length, (await lib.items()).length], ['other-device', 'recipe', 0, 1], by);
+  }
+});
+
+test('deleted while waiting, then restored: it is read after all', async () => {
+  const lib = await library();
+  const { item } = await lib.begin(link(IG, { isInstagram: true }));
+  await lib.call('store.deleteItems', [[item.id]]);
+  lib.pass();
+  assert.equal(await lib.call('waiting.claim'), null);
+  assert.ok((await lib.call('waiting.soon')) > 0, 'not asked for again at once');
+  await lib.call('store.restoreItems', [[item.id]]);
+  lib.pass();
+  assert.equal((await lib.call('waiting.claim')).id, item.id);
+  assert.equal((await lib.finish(item.id, ig(RECIPE))).item.kind, 'recipe');
+});
+
+test('moved to a Lifestyle view while its page was read: the post teaches, not the bare link', async () => {
+  const lib = await library();
+  const { item } = await lib.begin(link(IG, { isInstagram: true, title: 'Shared by Mia' }));
+  await lib.call('views.put', [[item.id], 'kind:workout']);
+  assert.deepEqual((await lib.prefs()).learnedKinds, {});
+  const done = await lib.finish(item.id, ig('Kettlebell windmill flow for tight shoulders'));
+  assert.equal(done.item.kind, 'workout');
+  const { learnedKinds } = await lib.prefs();
+  assert.ok(learnedKinds.kettlebell?.workout > 0);
+  assert.equal(learnedKinds.shared, undefined);
 });

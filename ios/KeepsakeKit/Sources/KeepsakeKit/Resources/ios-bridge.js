@@ -239,6 +239,17 @@
   };
   const itemOp = (id, was, item) => [id, was, item && stored('items', item), item && factOf(item)];
 
+  // iCloud keeps one of two saves of the same link (SyncDedupe.swift), and it may keep the other device's id
+  // with this one's bare fields. The note then belongs to the save that is left. Its id, or null when there
+  // is none (deleted for good): the note goes.
+  const rehome = (id, text) => {
+    const { base } = JSON.parse(text);
+    const left = base?.urlKey ? JSON.parse(db.byIndex('items', 'urlKey', base.urlKey)).find((i) => !i.deletedAt && i.id !== id) : null;
+    const move = left && noteOf(left.id) == null;
+    const r = db.swapBoth('[]', JSON.stringify([[WAITING + id, text, null], ...(move ? [[WAITING + left.id, null, text]] : [])]));
+    if (r !== 'conflict') check(r);
+    return left ? left.id : null;
+  };
   globalThis.waiting = {
     // Saves the bare link now. The same answer as capture(): the save, or the one it duplicates.
     async begin(product, options, share) {
@@ -257,10 +268,14 @@
         const text = noteOf(id);
         const was = db.get('items', id);
         const current = was == null ? null : loaded('items', JSON.parse(was));
-        if (!current || current.deletedAt) {
-          if (text != null) kv.remove(JSON.stringify([WAITING + id]));
-          return { ok: true, gone: true };
+        if (!current && text != null) {
+          const kept = rehome(id, text);
+          if (!kept) return { ok: true, gone: true };
+          id = kept;
+          continue;
         }
+        // In the Trash: the note stays, so a save you restore is still read.
+        if (!current || current.deletedAt) return { ok: true, gone: true };
         // Completed already, by the other process.
         if (text == null) return { ok: true, item: current, collection: null, classification: null };
         const note = JSON.parse(text);
@@ -291,8 +306,10 @@
       const due = waitingNotes().filter((w) => w.note.next <= now || w.note.next > now + 2 * 864e5).sort((a, b) => b.note.at - a.note.at);
       for (const { id, text, note } of due) {
         const raw = db.get('items', id);
-        // Undone or deleted since: nothing to read.
-        if (raw == null || JSON.parse(raw).deletedAt) { kv.remove(JSON.stringify([WAITING + id])); continue; }
+        // Merged into another device's save of the same link: that one is read, the next time round.
+        if (raw == null) { rehome(id, text); continue; }
+        // In the Trash: nothing to read unless you restore it.
+        if (JSON.parse(raw).deletedAt) { setNote(id, text, { ...note, next: now + 864e5 }); continue; }
         const last = note.tries >= READ_TRIES;
         if (setNote(id, text, { ...note, next: now + READ_LEASE, tries: note.tries + 1 })) return { id, share: note.share, last };
       }
@@ -497,13 +514,14 @@
         const kind = target.slice(5);
         for (const it of items) {
           const now = await store.updateItem(it.id, K.kinds.kindChangePatch(it, kind, { yours: true }), { by: 'kind' });
-          await store.learnKindMove(now, K.kinds.kindOf(it), kind);
+          // A bare link teaches nothing: its lesson comes when its page has been read (finishCapture).
+          if (noteOf(it.id) == null) await store.learnKindMove(now, K.kinds.kindOf(it), kind);
         }
         return K.kinds.kindInfo(kind).plural;
       }
       for (const it of items) if (K.kinds.hasOwnView(K.kinds.kindOf(it))) {
         const now = await store.updateItem(it.id, { kind: K.kinds.shoppingKindFor(it), details: {} }, { by: 'kind' });
-        await store.learnKindMove(now, K.kinds.kindOf(it), 'link');
+        if (noteOf(it.id) == null) await store.learnKindMove(now, K.kinds.kindOf(it), 'link');
       }
       await store.moveItems(items.map((i) => i.id), target, { learn: learn || 'light' });
       const col = await store.getCollection(target);
@@ -935,8 +953,9 @@
     },
     // Undoing a save that just happened removes it outright (background.js UNDO_SAVE).
     async undoSave(id) {
-      await store.deleteForever([id]);
+      // The note first: a save undone is never looked for again.
       kv.remove(JSON.stringify([WAITING + id]));
+      await store.deleteForever([id]);
     },
     // Done on the share card with the save still where Internet Binder put it: the sorter learns a little.
     async confirmFiling(id) { return store.confirmFiling(id); },

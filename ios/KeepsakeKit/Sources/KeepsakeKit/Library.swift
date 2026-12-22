@@ -167,7 +167,8 @@ public final class Library: @unchecked Sendable {
         case .changed(let revision, let order):
             next = try last.flatMap { try patch(db, $0, revision: revision, order: order) } ?? readAll(db, revision: revision)
         }
-        kept.withLock { if ($0?.revision ?? -1) < next.revision { $0 = next } }
+        // Lower than the kept one: an older snapshot, or another database underneath. Read whole next time.
+        kept.withLock { if ($0?.revision ?? -1) <= next.revision { $0 = next } else { $0 = nil } }
         return next.saves
     }
 

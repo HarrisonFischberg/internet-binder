@@ -2538,7 +2538,10 @@ function teachKind(next, product, fromKind, toKind, inc) {
   for (const term of salientTerms(product)) {
     const entry = { ...(next.learnedKinds[term] || {}) };
     entry[toKind] = Math.min(kindsCap(), (entry[toKind] || 0) + inc);
-    if (fromKind && fromKind !== toKind && entry[fromKind]) entry[fromKind] = Math.max(0, entry[fromKind] - 0.5 * inc);
+    if (fromKind && fromKind !== toKind && entry[fromKind] > 0) entry[fromKind] = Math.max(0, entry[fromKind] - 0.5 * inc);
+    // You say this one is a workout: that outweighs what filing the word in collections says (kindEntry),
+    // which counts shop products too. Below zero is read only there; everywhere else it counts as nothing.
+    if (LAB.kindPlaces && inc >= lesson().strong && toKind !== 'link' && !(entry.link > 0) && next.learnedKeywords?.[term]) entry.link = Math.max(-kindsCap(), (entry.link || 0) - inc);
     for (const k of Object.keys(entry)) if (!entry[k]) delete entry[k];
     next.learnedKinds[term] = entry;
   }
@@ -2558,7 +2561,7 @@ export function learnKindFromCorrection(product, fromKind, toKind, prefs) {
 // collection's own words already hold that count: nothing new is stored, and a library that has learned
 // for months has it at once.
 const kindEntry = (kinds = {}, places) => {
-  const filed = places ? Math.min(kindsCap(), positiveTotal(places)) : 0;
+  const filed = places ? Math.min(kindsCap(), positiveTotal(places)) + Math.min(0, kinds.link || 0) : 0;
   return filed > (kinds.link || 0) ? { ...kinds, link: filed } : kinds;
 };
 

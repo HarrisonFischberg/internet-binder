@@ -402,7 +402,8 @@ final class ShareState {
         if let kept = result.duplicateOf {
             // The bare link gave way to the post you already had, so what you typed goes on that one.
             let typed = note.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !typed.isEmpty { try? await library.saveShareNote([kept.note ?? "", typed].filter { !$0.isEmpty }.joined(separator: " "), for: kept.id) }
+            // Unless Done had already put it there.
+            if !typed.isEmpty, !(kept.note ?? "").contains(typed) { try? await library.saveShareNote([kept.note ?? "", typed].filter { !$0.isEmpty }.joined(separator: " "), for: kept.id) }
             shelf = nil
             await show(result, in: library)
             return
@@ -670,11 +671,19 @@ final class ShareState {
             // that isn't enough (or iOS stops the extension first), the app finishes it.
             let reading = stillReading ? completing : nil
             closeThen { [self] in
-                var id = save.id, title = save.title
+                var id = save.id, title = save.title, place = destinationLabel
                 if let reading, case .done(let result, sharedOnly: _)? = await Self.value(of: reading, within: .milliseconds(2500)),
-                   let now = result.save ?? result.duplicateOf { id = now.id; title = now.title }
+                   let now = result.save ?? result.duplicateOf {
+                    id = now.id
+                    title = now.title
+                    // Where the finished save is, unless you chose a place: the card only knew the link.
+                    if result.duplicateOf != nil {
+                        let home = now.hasOwnView ? KindStyle(now.kind).plural : (result.destination ?? "")
+                        place = home.isEmpty ? "Review" : home
+                    } else if !moved { place = Self.label(result) }
+                }
                 await endNotice()
-                await SaveNotice.post(id: id, title: title, destination: destinationLabel)
+                await SaveNotice.post(id: id, title: title, destination: place)
                 // Only a place you were shown for the finished save is one you agreed to.
                 if reading == nil { try? await library.confirmFiling(id) }
                 await sendToICloud(id)

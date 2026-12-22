@@ -396,3 +396,12 @@ test('a run of saves: the collection you just put one in is the first tile; it n
   assert.equal(same.alternatives[0].collectionId, dump.id);
   assert.equal(same.suggested.collectionId, dump.id);
 });
+
+test('shop products filed with a word do not hold it back once you say a post is a workout', () => {
+  let prefs = emptyPrefs();
+  const workout = (t) => ({ ...igPost(t), kind: 'workout' });
+  for (const t of ['Kettlebell swing flow', 'Kettlebell clean ladder', 'Kettlebell press drill']) prefs = learnKindFromCorrection(workout(t), 'link', 'workout', prefs);
+  for (const t of ['Cast iron kettlebell 16kg', 'Adjustable kettlebell set', 'Competition kettlebell']) prefs = learnFromCorrection({ title: t, kind: 'product' }, null, 'gym', prefs, { strong: true });
+  for (const t of ['Slow kettlebell tempo', 'Kettlebell basics']) prefs = learnKindFromCorrection(workout(t), 'link', 'workout', prefs);
+  assert.equal(learnedKindOf(igPost('Kettlebell for busy mornings'), prefs)?.kind, 'workout');
+});

@@ -631,10 +631,14 @@ export async function finishCapture(store, base, current, rawProduct, options = 
   // You already filed it: no built-in collection is started for the sorter's own idea.
   const plan = await planCapture(store, product, options, { bare: filedByYou(base, current) });
   const planned = makeItem({ ...plan.fields, id: current.id, createdAt: current.createdAt });
+  // Nothing to call it after all: it keeps the name it was saved under.
+  if (planned.title === 'Untitled item') planned.title = base.title;
   const item = keepEdits(base, current, planned) || planned;
   return {
     item,
     settle: async (saved, learn) => {
+      // You put it somewhere that makes it another kind: posts like it are that.
+      if (filedByYou(base, current) && saved.kind !== planned.kind) await store.learnKindMove(saved, planned.kind, saved.kind);
       if (saved.collectionId === planned.collectionId) return settleCapture(store, saved, { ...plan, kind: saved.kind }, options, hooks);
       // Where you put it, not where the sorter would have: your move is the lesson, and the collection keeps its cover.
       await teachMove(store, saved, planned.collectionId, learn);
