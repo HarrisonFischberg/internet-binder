@@ -340,25 +340,37 @@ final class LibraryModel {
         finishing = true
         Task {
             if await library.finishWaiting() > 0 { refresh() }
+            // Before the work below: it can take half a minute (Apple Intelligence), and a waiting link is due sooner.
+            await finishSoon(library)
             try? await library.finishSaves()
             finishing = false
             refresh()
-            await finishSoon(library)
+            if finishMore { finishMore = false; finishSaves() }
         }
     }
     /// A link shared just before you opened the app may still be the share sheet's to read (it has 25 seconds
     /// before the app takes over), and one that got no answer is tried again after a minute: while the app
     /// stays open, come back for those. Anything due later waits for the next time it opens.
     private func finishSoon(_ library: Library) async {
+        let next = await library.nextWaiting()
         waitingRead?.cancel()
-        guard let wait = await library.nextWaiting(), wait <= 90 else { return }
+        waitingRead = nil
+        guard let wait = next, wait <= 90 else { return }
         waitingRead = Task {
             // At least 15 seconds apart, however many are due.
-            do { try await Task.sleep(for: .seconds(max(wait + 0.5, 15))) } catch { return }
+            try? await Task.sleep(for: .seconds(max(wait + 0.5, 15)))
+            // From here nothing can cancel it: a read that is cancelled keeps only what was shared.
+            guard !Task.isCancelled else { return }
             waitingRead = nil
-            finishSaves()
+            if await library.finishWaiting() > 0 {
+                refresh()
+                // The finished saves get the after-save work too, once the run under way is over.
+                if finishing { finishMore = true } else { finishSaves() }
+            }
+            await finishSoon(library)
         }
     }
+    @ObservationIgnored private var finishMore = false
     @ObservationIgnored private var waitingRead: Task<Void, Never>?
     @ObservationIgnored private var finishing = false
 
