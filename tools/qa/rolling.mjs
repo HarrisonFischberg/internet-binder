@@ -7,6 +7,8 @@
 //   node tools/qa/rolling.mjs --export <library export .json> [--from YYYY-MM-DD] [--to YYYY-MM-DD]
 //        [--variants shipped,idea,...]  names from sorter-variants.mjs, or a JSON object of LAB switches
 //                                       laid over SHIPPED; the first is what the others are compared with
+//        [--teach-kinds]                see Kinds below
+//        [--words]                      with --causes: the single sorter words behind each
 //        [--causes]                     the wrong filings of the first variant, one line each: places,
 //                                       confidence and the kinds of evidence, never a save's text
 //
@@ -16,6 +18,9 @@
 //     and teach nothing here, as they taught nothing in the app.
 //   - Clock. A move is fresh for a few weeks (recentLessons). The scorecard runs a month in a second, so
 //     every move stays brand new; here each save meets moves as old as they were.
+//   - Kinds. Putting a save in a Lifestyle view, or taking one out, is saved as the apps save it (by 'kind':
+//     ios-bridge.js put, dashboard.js putItems), which teaches the sorter nothing about kinds. --teach-kinds
+//     replays it as if it did (by 'user').
 //   - Collections appear on the day they were made (or first used), so nothing is filed into a
 //     collection that didn't exist yet. The first save into a new one can only be right in Review.
 import { readFileSync } from 'node:fs';
@@ -40,7 +45,7 @@ const evidenceOf = (reason) => [/learned/.test(reason) && 'learned', /you file p
 
 // One row per save: { id, at, yours, want, got, landed: right|review|wrong, rank and phoneRank (of the wanted
 // collection among the tiles, and among the iPhone's three; 0 first, -1 not there), confidence, reason }.
-export async function rolling(data, { to = '9999', learnFrom = (lessons) => lessons } = {}) {
+export async function rolling(data, { to = '9999', learnFrom = (lessons) => lessons, teachKinds = false } = {}) {
   const { cases, library } = casesFrom(data);
   const first = day(cases[0].at);
   const past = cases.filter((c) => day(c.at) === first);
@@ -96,8 +101,9 @@ export async function rolling(data, { to = '9999', learnFrom = (lessons) => less
       if (isNew) await make(library.collections.find((x) => x.id === wantId));
       // What you did next. A save nobody checked is only put where it sits, with no lesson.
       const learn = c.checked ? (inReview || inView ? 'strong' : 'light') : false;
-      if (c.want.view) { if (!right) await store.updateItem(item.id, { kind: c.want.view, collectionId: null, needsReview: false }, c.checked ? {} : { by: 'undo' }); } else if (item.collectionId === wantId && !inView) { if (c.checked) await store.confirmFiling(item.id); } else {
-        if (inView) await store.updateItem(item.id, { kind: 'link' }, c.checked ? {} : { by: 'undo' });
+      const by = c.checked ? { by: teachKinds ? 'user' : 'kind' } : { by: 'undo' };
+      if (c.want.view) { if (!right) await store.updateItem(item.id, { kind: c.want.view, collectionId: null, needsReview: false }, by); } else if (item.collectionId === wantId && !inView) { if (c.checked) await store.confirmFiling(item.id); } else {
+        if (inView) await store.updateItem(item.id, { kind: 'link' }, by);
         await store.moveItems([item.id], wantId, { learn });
       }
     }
@@ -138,7 +144,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
   let base = null;
   for (const name of names) {
     setSorterLab(name.startsWith('{') ? { ...SHIPPED, ...JSON.parse(name) } : VARIANTS[name]);
-    const rows = (await rolling(data, { to: args.to || '9999' })).filter((r) => day(r.at) >= (args.from || ''));
+    const rows = (await rolling(data, { to: args.to || '9999', teachKinds: !!args['teach-kinds'] })).filter((r) => day(r.at) >= (args.from || ''));
     setSorterLab(SHIPPED);
     console.log(name);
     for (const [g, keep] of GROUPS) {
