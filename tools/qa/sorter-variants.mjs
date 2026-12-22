@@ -10,6 +10,8 @@ const VOCAB_ALL = { vocabAliases: true, vocabWords: true, vocabTrim: true, vocab
 export const VARIANTS = {
   base: {},
   shipped: SHIPPED,
+  // The engine up to build 85: without the two switches rolling.mjs led to (kindPlaces, tileRun).
+  'shipped-85': (({ kindPlaces, tileRun, ...rest }) => rest)(SHIPPED),
   // The shipped switches with the light stemmer, which the app left out (see categorizer.js SHIPPED). Shipping
   // it would mean rewriting each library's learned words once (they are written unstemmed).
   'shipped-stem': { ...SHIPPED, stem: true },
