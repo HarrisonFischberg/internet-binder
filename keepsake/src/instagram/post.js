@@ -71,25 +71,36 @@ function parseJsonLoose(text) {
   return null;
 }
 
+// What Instagram's own wrapper (`mia on March 3, 2025: "caption".`) holds. The wrapper opens with a quote
+// and closes with one, usually with a period and a space after it: those go, and nothing of the caption's
+// own does, even when it ends in a quote or a period too (`"He said "go".".`). No opening quote: no wrapper.
+function unwrapCaption(text) {
+  return /^["“]/.test(text) ? text.slice(1).replace(/["”]\.?\s*$/, '') : text;
+}
+
 function fromMeta(meta) {
   const out = { caption: '', creator: '', image: '', likes: null, postedAt: '' };
   const og = String(meta['og:description'] || meta.description || '');
   // "1,234 likes, 56 comments - creator on March 3, 2025: "caption text""
   // "creator on Instagram: "caption text""
-  let m = og.match(/^(?:([\d.,]+[KM]?)\s+likes?,\s*[\d.,]+[KM]?\s+comments?\s*-\s*)?([A-Za-z0-9._]{2,30})\s+on\s+(?:Instagram|([A-Z][a-z]+ \d{1,2}, \d{4})):\s*["“]?([\s\S]*?)["”]?\s*$/);
+  const m = og.match(/^(?:([\d.,]+[KM]?)\s+likes?,\s*[\d.,]+[KM]?\s+comments?\s*-\s*)?([A-Za-z0-9._]{2,30})\s+on\s+(?:Instagram|([A-Z][a-z]+ \d{1,2}, \d{4})):\s*([\s\S]*)$/);
+  // "Creator Name on Instagram: "caption"": a display name, which says nothing about the account.
+  const named = m ? null : og.match(/^[^"“\n]{1,120}?\s+on\s+(?:Instagram|[A-Z][a-z]+ \d{1,2}, \d{4}):\s*(["“][\s\S]*)$/);
   if (m) {
     out.likes = m[1] ? Number(m[1].replace(/,/g, '')) || null : null;
     out.creator = m[2];
     out.postedAt = m[3] || '';
-    out.caption = m[4] || '';
+    out.caption = unwrapCaption(m[4] || '');
+  } else if (named) {
+    out.caption = unwrapCaption(named[1]);
   } else if (og) {
     out.caption = og.replace(/^["“]|["”]$/g, '');
   }
   const t = String(meta['og:title'] || '');
   // "Creator Name on Instagram: "caption""  |  "Creator Name | Instagram"
-  const tm = t.match(/^(.+?)\s+on Instagram:\s*["“]?([\s\S]*?)["”]?\s*$/);
+  const tm = t.match(/^(.+?)\s+on Instagram:\s*([\s\S]*)$/);
   if (tm) {
-    if (!out.caption) out.caption = tm[2] || '';
+    if (!out.caption) out.caption = unwrapCaption(tm[2] || '');
     if (!out.creator) {
       const um = tm[1].match(/\(@?([A-Za-z0-9._]{2,30})\)/) || tm[1].match(/^@?([A-Za-z0-9._]{2,30})$/);
       if (um) out.creator = um[1];
