@@ -295,6 +295,12 @@
     if (now.length || !later.length) await moveItems(now, collectionId, options);
     if (later.length) await moveItems(later, collectionId, { ...options, learn: false });
   };
+  // Erasing the library takes what was shared to it as well.
+  const clearAll = store.clearAll.bind(store);
+  store.clearAll = async () => {
+    await clearAll();
+    kv.remove(JSON.stringify(waitingNotes().map((w) => WAITING + w.id)));
+  };
   const confirmFiling = store.confirmFiling.bind(store);
   store.confirmFiling = async (id) => (noteOf(id) != null ? false : confirmFiling(id));
 
