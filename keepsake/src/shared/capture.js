@@ -10,10 +10,12 @@ import { parsePostBundle } from '../instagram/post.js';
 import { isXPost, parseXPost, xPostRecord, xPostUrl } from './xPost.js';
 import { parseLink, mergeLinkRead, productSpecs, stockStatus } from './linkReader.js';
 import { screenshotFacts } from './screenshot.js';
-import { isKind, kindInfo, hasOwnView, detailsForKind, sanitizeDetails, placeFromText, addressFromLine, genericTitle, kindFromSchemaTypes, recipeFromSchema, recipeFromText, workoutFromText, looksLikeWorkout, isWorkoutPost, isRecipePost, recipeOrWorkout, placeFromSchema, placeFromMapsUrl, placeFromProfile, placeFromHome, videoPlatform, videoFromCapture, articleFromCapture, isYouTube, titleSite, mediaFromSchema, bookFromSchema } from './kinds.js';
+import { isKind, kindInfo, hasOwnView, kindChangePatch, shoppingKindFor, detailsForKind, sanitizeDetails, placeFromText, addressFromLine, genericTitle, kindFromSchemaTypes, recipeFromSchema, recipeFromText, workoutFromText, looksLikeWorkout, isWorkoutPost, isRecipePost, recipeOrWorkout, placeFromSchema, placeFromMapsUrl, placeFromProfile, placeFromHome, videoPlatform, videoFromCapture, articleFromCapture, isYouTube, titleSite, mediaFromSchema, bookFromSchema } from './kinds.js';
 import { stateCode } from './places.js';
 import { guessTopics, hasTopic } from './topics.js';
 import { aiAvailable, usableKey } from '../ai/provider.js';
+import { makeItem } from './storage.js';
+import { normalizeUrl } from './url.js';
 
 // Lifestyle kinds whose details are filled in after the save (AI or Lookups, when turned on).
 export const FILLED_KINDS = ['place', 'media', 'book', 'recipe', 'workout'];
@@ -437,23 +439,44 @@ function supplementFromScreenshot(product, base, ocr) {
   return { kind, details: { ...merged, source: merged.source || 'screenshot', screenshotFields: fields } };
 }
 
+// The save you already have for what was captured, as the caller hears about it; null when it's new.
+async function alreadySaved(store, product) {
+  const existing = await store.findByUrl(product.canonicalUrl || product.url);
+  return existing ? duplicateOf(store, existing) : null;
+}
+
+async function duplicateOf(store, existing) {
+  const col = existing.collectionId ? await store.getCollection(existing.collectionId) : null;
+  return { ok: true, duplicate: true, existing: { id: existing.id, title: existing.title, collectionId: existing.collectionId, collectionName: col ? col.name : '' } };
+}
+
 // instant: saved with no preview (on-page button, right-click). Then a local pick below
 // AUTO_FILE_CONFIDENCE goes to Review with that pick as the suggestion, like the toolbar.
 // deferAi: part of a bulk import (open tabs). Nothing goes to your AI provider now; the save is flagged
 // (needsAi) for Run AI on imported saves, which you start yourself.
 // confirmed: you were shown where it goes (the toolbar's "Where does it live?") and saved it there.
-export async function saveCapture(store, rawProduct, { collectionId = null, force = false, source = 'toolbar', classification: given = null, note = '', learn = 'light', instant = false, deferAi = false, confirmed = false } = {}, { enrich = () => {}, fill = () => {} } = {}) {
+export async function saveCapture(store, rawProduct, options = {}, hooks = {}) {
   const product = normalizeProduct(rawProduct);
   // A capture is always a new save: an id from the caller (a page's content script) would overwrite that save.
   delete product.id;
-  if (!force) {
-    const existing = await store.findByUrl(product.canonicalUrl || product.url);
-    if (existing) {
-      const col = existing.collectionId ? await store.getCollection(existing.collectionId) : null;
-      return { ok: true, duplicate: true, existing: { id: existing.id, title: existing.title, collectionId: existing.collectionId, collectionName: col ? col.name : '' } };
-    }
+  if (!options.force) {
+    const duplicate = await alreadySaved(store, product);
+    if (duplicate) return duplicate;
   }
-  const [collections, prefs, settings] = await Promise.all([store.getCollections(), store.getPrefs(), store.getSettings()]);
+  const plan = await planCapture(store, product, options);
+  const item = await store.addItem(plan.fields);
+  return settleCapture(store, item, plan, options, hooks);
+}
+
+// What a capture becomes: every field of its save, and where it goes. Nothing is written except a built-in
+// collection the sorter starts for it (bare: not even that). saveCapture and finishCapture both save
+// exactly this, so a save written in two steps is the save one step would have made.
+async function planCapture(store, product, { collectionId = null, classification: given = null, note = '', instant = false, deferAi = false } = {}, { bare = false } = {}) {
+  let [collections, prefs, settings] = await Promise.all([store.getCollections(), store.getPrefs(), store.getSettings()]);
+  if (bare) {
+    prefs = { ...prefs, autoCreateCollections: false };
+    settings = { ...settings, autoCreateCollections: false };
+  }
   const attached = product.attachedOCR;
   delete product.attachedOCR;
   let { kind, details } = supplementFromScreenshot(product, captureFacts(product), attached);
@@ -523,7 +546,7 @@ export async function saveCapture(store, rawProduct, { collectionId = null, forc
       targetId = classification.collectionId;
     }
   }
-  const item = await store.addItem({
+  const fields = {
     ...product,
     note,
     collectionId: targetId,
@@ -538,9 +561,14 @@ export async function saveCapture(store, rawProduct, { collectionId = null, forc
     categorizationSource: userChose ? 'manual' : 'local',
     categorizationReason: userChose ? 'Chosen by you' : classification.reason,
     needsReview: !userChose && classification.isInbox,
-  });
+  };
+  return { fields, kind, targetId, userChose, classification, aiWanted: aiWanted && !fromPage };
+}
+
+// Once the save is written: what your choice teaches the sorter, the collection's cover, and the work queued after it.
+async function settleCapture(store, item, { kind, targetId, userChose, classification, aiWanted }, { learn = 'light', confirmed = false } = {}, { enrich = () => {}, fill = () => {} } = {}) {
   const collection = targetId ? await store.getCollection(targetId) : null;
-  if (userChose && learn && product.title) {
+  if (userChose && learn && item.originalTitle) {
     // Overriding the suggestion is a correction worth learning from.
     const prefs2 = await store.getPrefs();
     await store.setPrefs(learnFromCorrection(item, classification.isInbox ? null : classification.collectionId, targetId, prefs2, { strong: learn === 'strong' }));
@@ -551,7 +579,137 @@ export async function saveCapture(store, rawProduct, { collectionId = null, forc
   if (collection && !collection.coverImage && item.image) {
     await store.updateCollection(collection.id, { coverImage: item.image });
   }
-  if (aiWanted && !fromPage) enrich(item.id);
+  if (aiWanted) enrich(item.id);
   if (FILLED_KINDS.includes(kind)) fill(item.id);
   return { ok: true, item, collection, classification: { ...classification, collectionId: targetId, collectionName: collection ? collection.name : classification.collectionName } };
+}
+
+// --- saved first, read after (the iPhone's Share Sheet) ---------------------------------------------
+// A link shared from another app says little until its page is read, which takes seconds and may never
+// finish (iOS can stop the share sheet at any moment). So the bare link is saved at once (startCapture)
+// and the same save is completed when the page is read (finishCapture). The caller does the writing
+// (ios-bridge.js), because each step has to land in one go with its note of what is still to be read.
+
+// The bare link as a save, not written yet: { ok, item, … }, or the save it duplicates. Filed only where
+// the sorter is sure from what little there is; it teaches nothing, starts no collection and queues no AI.
+export async function startCapture(store, rawProduct, options = {}) {
+  const product = normalizeProduct(rawProduct);
+  delete product.id;
+  const duplicate = await alreadySaved(store, product);
+  if (duplicate) return duplicate;
+  const plan = await planCapture(store, product, options, { bare: true });
+  const { fields } = plan;
+  if (!fields.title) fields.title = `${prettyRetailer(hostnameOf(fields.canonicalUrl || fields.url)) || 'Shared'} link`;
+  if (fields.needsReview && !product.description) fields.categorizationReason = 'Only the link so far, so there was nothing to sort by';
+  // Never "finishing details" (pending): on any device that means waiting for the AI tidy, and there is nothing to tidy.
+  const item = makeItem({ ...fields, captureState: 'complete', understoodAt: null });
+  const collection = item.collectionId ? await store.getCollection(item.collectionId) : null;
+  return { ok: true, item, collection, classification: { ...plan.classification, collectionId: item.collectionId, collectionName: collection ? collection.name : plan.classification.collectionName } };
+}
+
+// Completes a save made by startCapture, now that its page was read. base: that save as it was written;
+// current: as it is now. Returns what to write, and `settle(learn)` to call once it is written:
+//   { item }                       the save, complete: what saveCapture would have made, plus whatever you did since
+//   { twin, carry(twinNow) }       the link led to a post you already have: this save goes, and carry gives
+//                                  that one with what you did here (null: nothing to add)
+export async function finishCapture(store, base, current, rawProduct, options = {}, hooks = {}) {
+  const product = normalizeProduct(rawProduct);
+  delete product.id;
+  // Only a link that turned out to be another address: two saves of one address are iCloud's (a second
+  // device saved it too), which merges them; removing this one here could leave neither.
+  const key = normalizeUrl(product.canonicalUrl || product.url);
+  if (key && key !== base.urlKey) {
+    const twin = (await store.db.byIndex('items', 'urlKey', key)).find((i) => !i.deletedAt && i.id !== current.id);
+    if (twin) {
+      return {
+        twin,
+        carry: (now) => keepEdits(base, current, now, { joinNote: true }),
+        settle: async (saved, learn) => { await teachMove(store, saved, twin.collectionId, learn); return duplicateOf(store, saved); },
+      };
+    }
+  }
+  // You already filed it: no built-in collection is started for the sorter's own idea.
+  const plan = await planCapture(store, product, options, { bare: filedByYou(base, current) });
+  const planned = makeItem({ ...plan.fields, id: current.id, createdAt: current.createdAt });
+  const item = keepEdits(base, current, planned) || planned;
+  return {
+    item,
+    settle: async (saved, learn) => {
+      if (saved.collectionId === planned.collectionId) return settleCapture(store, saved, { ...plan, kind: saved.kind }, options, hooks);
+      // Where you put it, not where the sorter would have: your move is the lesson, and the collection keeps its cover.
+      await teachMove(store, saved, planned.collectionId, learn);
+      const collection = saved.collectionId ? await store.getCollection(saved.collectionId) : null;
+      return { ok: true, item: saved, collection, classification: { ...plan.classification, collectionId: saved.collectionId, collectionName: collection ? collection.name : '' } };
+    },
+  };
+}
+
+// A move made while the save was still a bare link teaches now, from what the save really says.
+async function teachMove(store, item, from, learn) {
+  if (!learn || !item.collectionId || item.collectionId === from || !item.title) return;
+  await store.setPrefs(learnFromCorrection(item, from || null, item.collectionId, await store.getPrefs(), { strong: learn === 'strong' }));
+}
+
+// The same value, whatever order iCloud wrote its fields back in; missing and null are the same.
+function same(a, b) {
+  if (a === b || (a ?? null) === (b ?? null)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])].every((k) => same(a[k], b[k]));
+}
+
+const FILING_FIELDS = ['needsReview', 'categorizationSource', 'categorizationReason', 'confidence', 'filing', 'filingConfirmed'];
+const URL_FIELDS = ['url', 'canonicalUrl', 'sourceUrl', 'urlKey', 'host'];
+// Decided below, or not anyone's edit.
+const NOT_COPIED = new Set([...FILING_FIELDS, ...URL_FIELDS, 'id', 'createdAt', 'updatedAt', 'originalTitle', 'type', 'kind', 'details', 'collectionId', 'previousCollections', 'userFields', 'topicsBy']);
+// Yours alone: AI never writes these.
+const YOURS = new Set(['note', 'favorite', 'purchased', 'status', 'archived', 'openedAt', 'wishHidden', 'wishName', 'dealSkip', 'deals', 'relatedItemId']);
+
+// An AI read the bare link meanwhile (Fix with AI, or another device's own sweep). What it made of an
+// address counts for less than the page itself; what you did by hand still counts.
+const readByAi = (base, current) => !!current.understoodAt && current.understoodAt !== base.understoodAt;
+const refiled = (base, current) => ['collectionId', 'needsReview'].some((k) => !same(base[k], current[k]));
+const filedByYou = (base, current) => (current.userFields || []).includes('collectionId') || (refiled(base, current) && !readByAi(base, current));
+
+// `onto` with everything that was done to the save between base and current, as if it had been done to
+// `onto` itself; null when nothing was. One rule for all of it: a field that changed keeps its change.
+function keepEdits(base, current, onto, { joinNote = false } = {}) {
+  const yours = new Set(current.userFields || []);
+  const ai = readByAi(base, current);
+  const next = { ...onto };
+  let changed = false;
+  for (const k of new Set([...Object.keys(base), ...Object.keys(current)])) {
+    if (NOT_COPIED.has(k)) continue;
+    if (!yours.has(k) && (same(base[k], current[k]) || (ai && !YOURS.has(k)))) continue;
+    next[k] = k === 'note' && joinNote && onto.note && current.note && onto.note !== current.note ? `${onto.note}\n${current.note}` : current[k];
+    if (k === 'topics') next.topicsBy = current.topicsBy;
+    changed = true;
+  }
+  if (yours.has('url')) { for (const k of URL_FIELDS) next[k] = current[k]; changed = true; }
+
+  const rekinded = yours.has('kind') || (!ai && current.kind !== base.kind);
+  const moved = filedByYou(base, current) || (ai && refiled(base, current) && onto.needsReview);
+  if (rekinded && hasOwnView(current.kind)) {
+    // Put in a Lifestyle view: that kind, its details worked out from all the save now says.
+    const { title, ...patch } = kindChangePatch(next, current.kind, { yours: yours.has('kind') });
+    Object.assign(next, patch, title && !yours.has('title') ? { title } : {}, { collectionId: null, needsReview: false });
+    changed = true;
+  } else if (moved || rekinded) {
+    // In a collection, or back to Review: something to file, so never a Lifestyle kind.
+    const kind = yours.has('kind') ? current.kind : hasOwnView(next.kind) ? shoppingKindFor(next) : next.kind;
+    if (kind !== next.kind) Object.assign(next, { kind, details: {} });
+    for (const k of FILING_FIELDS) if (!same(base[k], current[k])) next[k] = current[k];
+    next.needsReview = current.needsReview;
+    next.collectionId = current.collectionId;
+    next.previousCollections = [...(onto.previousCollections || []), ...(onto.collectionId && onto.collectionId !== current.collectionId ? [onto.collectionId] : []),
+      ...(current.previousCollections || []).filter((c) => c !== base.collectionId)].slice(-20);
+    changed = true;
+  }
+  // Details you filled in on the bare link (an ingredient, an address), beside what the page says.
+  if (!ai && !rekinded && next.kind === current.kind && !same(base.details, current.details)) {
+    next.details = { ...next.details };
+    for (const [k, v] of Object.entries(current.details || {})) if (!same(base.details?.[k], v)) next.details[k] = v;
+    changed = true;
+  }
+  if (!changed) return null;
+  return makeItem({ ...next, id: onto.id, createdAt: onto.createdAt, userFields: [...new Set([...(onto.userFields || []), ...(next.userFields || []), ...yours])] });
 }

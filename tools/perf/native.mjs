@@ -82,6 +82,19 @@ export function open(path = ':memory:', { coreSrc, bridgeSrc }) {
         });
       } catch (e) { return String(e.message || e); }
     },
+    swapBoth: (itemsJSON, settingsJSON) => {
+      try {
+        return tx(() => {
+          const items = JSON.parse(itemsJSON);
+          const settings = JSON.parse(settingsJSON);
+          for (const [key, expected] of items) if ((ndb.get('items', key) ?? null) !== (expected ?? null)) return 'conflict';
+          for (const [key, expected] of settings) if (kv.text(key) !== (expected ?? null)) return 'conflict';
+          for (const [key, , next, fact] of items) next == null ? db.prepare('DELETE FROM item WHERE key = ?').run(key) : upsert('items', next, fact);
+          for (const [key, , next] of settings) next == null ? db.prepare('DELETE FROM setting WHERE key = ?').run(key) : db.prepare('INSERT OR REPLACE INTO setting (key, value) VALUES (?, ?)').run(key, next);
+          return '';
+        });
+      } catch (e) { return String(e.message || e); }
+    },
     clear: (json) => safe(() => tx(() => { for (const s of JSON.parse(json)) db.exec(`DELETE FROM "${SPECS[s].table}"`); })),
     liveCounts: (column) => JSON.stringify(Object.fromEntries(db.prepare(`SELECT "${column}" AS value, COUNT(*) AS n FROM item WHERE deletedAt IS NULL AND "${column}" IS NOT NULL AND "${column}" != '' GROUP BY "${column}"`).all().map((r) => [r.value, r.n]))),
     missingFacts: () => bodies(db.prepare('SELECT body FROM item WHERE fact IS NULL').all()),
@@ -116,6 +129,8 @@ export function open(path = ':memory:', { coreSrc, bridgeSrc }) {
     set: (json) => safe(() => tx(() => { for (const [k, v] of Object.entries(JSON.parse(json))) db.prepare('INSERT OR REPLACE INTO setting (key, value) VALUES (?, ?)').run(k, JSON.stringify(v)); })),
     remove: (json) => safe(() => { for (const k of JSON.parse(json)) db.prepare('DELETE FROM setting WHERE key = ?').run(k); }),
     clear: () => safe(() => db.exec('DELETE FROM setting')),
+    text: (key) => db.prepare('SELECT value FROM setting WHERE key = ?').get(key)?.value ?? null,
+    texts: (prefix) => JSON.stringify(db.prepare('SELECT key, value FROM setting WHERE substr(key, 1, ?) = ?').all(prefix.length, prefix).map((r) => [r.key, r.value])),
   };
   for (const k of Object.keys(ndb)) ndb[k] = metered(`db.${k}`, ndb[k]);
   for (const k of Object.keys(kv)) kv[k] = metered(`kv.${k}`, kv[k]);

@@ -893,6 +893,12 @@ export function createStore(kv, db = memoryRecordBackend()) {
       return next;
     },
 
+    // You moved a save into a Lifestyle view or out of one: posts like it are that kind ('link' for a post
+    // that went to a collection). The move itself is written by 'kind', which updateItem doesn't learn from.
+    async learnKindMove(item, from, to) {
+      if (item && from !== to) await kvUpdate('prefs', emptyPrefs(), (prefs) => learnKindFromCorrection(item, from, to, { ...emptyPrefs(), ...prefs }));
+    },
+
     // Moves items to the Trash. They stay restorable for TRASH_DAYS.
     async deleteItems(ids) {
       const now = nowIso();

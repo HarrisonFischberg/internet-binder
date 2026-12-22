@@ -428,7 +428,12 @@ public final class Library: @unchecked Sendable {
     /// reader found (Safari), or just a URL, title and text from another app.
     public func capture(product: [String: Any], source: String = "share-sheet") async throws -> CaptureResult {
         try await prepare()
-        let r = try await core.call("capture", [product, ["source": source, "instant": true]]) as? [String: Any] ?? [:]
+        return try captureResult(try await core.call("capture", [product, ["source": source, "instant": true]]))
+    }
+
+    /// What `capture`, `begin` and `finish` answer, checked against the library.
+    func captureResult(_ answer: Any) throws -> CaptureResult {
+        let r = answer as? [String: Any] ?? [:]
         if let message = r["error"] as? String, r["ok"] as? Bool != true { throw CoreError.failed(message) }
         // A JS response alone is not a receipt. The host may dismiss this extension
         // as soon as capture returns, so require a readable row in the shared library.
