@@ -667,8 +667,8 @@ export function createStore(kv, db = memoryRecordBackend()) {
         // The AI change log was one growing array; each entry is its own record now.
         await splitAiLog();
         if (!(await db.count('collections'))) await db.put('collections', Object.values(defaultCollections()));
-        if (!(await db.get('kv', 'prefs'))) await kvSet('prefs', emptyPrefs());
-        if (!(await db.get('kv', 'importHistory'))) await kvSet('importHistory', { instagram: {} });
+        if (!(await db.has('kv', 'prefs'))) await kvSet('prefs', emptyPrefs());
+        if (!(await db.has('kv', 'importHistory'))) await kvSet('importHistory', { instagram: {} });
         const textRepaired = raw[KEYS.meta]?.textRepairedAt ? null : await repairEncodedText();
         const kindCollections = raw[KEYS.meta]?.kindCollectionsRemovedAt ? null : await removeKindCollections();
         const aiBacklog = raw[KEYS.meta]?.aiBacklogAt ? null : await queueUnreadImports();
