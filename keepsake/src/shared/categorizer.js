@@ -26,7 +26,7 @@
 // An optional AI provider (src/ai/provider.js) can be layered on top by callers.
 
 import { DEFAULT_TAXONOMY, STOPWORDS } from './taxonomy.js';
-import { TOPICS, TOPIC_ALIASES, hasTopic } from './topics.js';
+import { TOPICS, TOPIC_ALIASES } from './topics.js';
 import { EXTRA_ALIASES, EXTRA_WORDS, TRIM, EXTRA_TOPICS, EXTRA_TOPIC_ALIASES, CURIOUS_TOPIC, CURIOUS_ALIASES, RELATED, SOCIAL_SOFT, TAX_ALIASES } from './topic-vocab.js';
 import { lightSuffix, emojiWords, spellEmoji, FOREIGN_COMMON, glossWords, makeSplitter } from './terms.js';
 import { CLUSTERS } from './clusters.js';
@@ -139,6 +139,9 @@ function labTopicWordsFor(collection, collections) {
 //   tiles: Review's tiles filled from your last-used and most-used collections
 //   lesson.strong 1.5: "use this for similar items" teaches half as hard as before
 //   nb: learned words weighed as log-likelihood ratios (nbWeight), scaled by 1.5
+// Added after build 85 (tools/qa/rolling.mjs), on top of that variant:
+//   kindPlaces: words you file into collections count against "you file posts like this in Workouts" (kindEntry)
+//   tileRun: Review's first tile is where you put your last save, when that was at most 30 minutes ago (runOf)
 const deepFreeze = (o) => { for (const v of Object.values(o)) if (v && typeof v === 'object') deepFreeze(v); return Object.freeze(o); };
 export const SHIPPED = deepFreeze({
   vocabAliases: true, vocabWords: true, vocabTrim: true, vocabTopics: ['Road trip'], vocabJoin: true, vocabTax: true, vocabSocial: true, vocabBorrow: true,
@@ -148,6 +151,7 @@ export const SHIPPED = deepFreeze({
   tiles: true, tileFill: 3, tilePrior: 'mix',
   lesson: { strong: 1.5 },
   nb: true, nbMode: 'llr', nbScale: 1.5,
+  kindPlaces: true, tileRun: 30,
 });
 const copyOf = (o) => JSON.parse(JSON.stringify(o));
 // Switches for trying sorter ideas side by side (tools/qa/sorter-lab.mjs). In the app it holds SHIPPED and
@@ -1756,8 +1760,9 @@ export function classify(product, context = {}) {
     if (LAB.tiles && tileRanking) {
       // What stays first: the collection it files to, or the two your keywords tied between.
       const pin = !result.isInbox ? [result.collectionId] : result.suggested && result.confidence === 0.5 && /^Your keywords match both/.test(result.reason) ? result.alternatives.slice(0, 2).map((a) => a.collectionId) : [];
-      result.alternatives = labTiles(tileRanking, pin, prefs, collections, product, reranked ? result.alternatives : null, LAB.tileRun && result.isInbox && !pin.length && social ? runOf(prefs, collections, context.now) : null);
-      if (result.isInbox && !pin.length && result.suggested !== undefined) result.suggested = result.alternatives.find((a) => !a.prior) || null;
+      result.alternatives = labTiles(tileRanking, pin, prefs, collections, product, reranked ? result.alternatives : null, LAB.tileRun && result.isInbox && !pin.length && social && tileRanking.length ? runOf(prefs, collections, context.now) : null);
+      // The suggestion is what the words say (the reason names it); a run of saves only moves the tiles.
+      if (result.isInbox && !pin.length && result.suggested !== undefined) result.suggested = result.alternatives.find((a) => !a.prior && !a.run) || null;
     }
     if (LAB.trace) LAB.trace({ ...(feat || {}), confidence: result.confidence, isInbox: result.isInbox, collectionName: result.collectionName }, product);
     return result;
@@ -1906,8 +1911,8 @@ function tilePriors(prefs, collections) {
   return prior;
 }
 
-// The collection you put the last save in, when that was minutes ago (LAB.tileRun): saves made in one
-// sitting mostly go to one place.
+// The collection you put your last save in by hand, when that was at most LAB.tileRun minutes ago: posts saved in
+// one sitting mostly go to one place, so it is Review's first tile. It never files anything.
 function runOf(prefs, collections, now) {
   const last = (Array.isArray(prefs?.corrections) ? prefs.corrections : []).at(-1);
   const age = (Number.isFinite(Number(now)) ? Number(now) : Date.now()) - Date.parse(last?.at);
@@ -1935,7 +1940,11 @@ function labTiles(ranked, pin, prefs, collections, product, order = null, run = 
     const r = ranked.find((x) => x.cand.id === id);
     if (r) push(alt(r));
   }
-  if (run) push({ collectionId: run.id, collectionName: run.name, taxonomyKey: run.taxonomyKey || null, score: Math.round((ranked.find((x) => x.cand.id === run.id)?.score || 0) * 10) / 10, isNew: false });
+  // `run` marks a tile put ahead of what the words say (when the words agree it is first anyway).
+  if (run && scored[0]?.r.cand.id !== run.id) {
+    const r = ranked.find((x) => x.cand.id === run.id);
+    push({ collectionId: run.id, collectionName: run.name, taxonomyKey: run.taxonomyKey || null, score: r ? Math.round(r.score * 10) / 10 : 0, isNew: false, run: true });
+  }
   if (order) for (const a of order) { if (out.length < 4) push(a); }
   else for (const { r } of scored) if (out.length < 4) push(alt(r));
   const want = Number(LAB.tileFill) || 0;
@@ -2416,7 +2425,6 @@ function teach(next, product, fromId, toId, options) {
     for (const k of Object.keys(hp)) if (!hp[k]) delete hp[k];
     next.retailerPrefs[host] = hp;
   }
-  if (LAB.kindLink && !options.library && product?.kind === 'link' && isSocialPost(product)) teachKind(next, product, null, 'link', L.confirm);
   if (LAB.exemplars) rememberExemplar(next, product, terms, toId, options);
   // The log is of changes you made; keeping a suggestion isn't one.
   if (options.confirm) return;
@@ -2477,7 +2485,7 @@ export function learnFromSaves(saves, prefs) {
 function teachSaves(saves, prefs) {
   const next = copyForLearning(prefs);
   for (const s of saves || []) {
-    if (s?.collectionId && s.title) teach(next, s, null, s.collectionId, { confirm: true, weight: libraryLessonWeight(s), library: true });
+    if (s?.collectionId && s.title) teach(next, s, null, s.collectionId, { confirm: true, weight: libraryLessonWeight(s) });
     if (s?.title && isSocialPost(s) && (LEARNED_KINDS.has(s.kind) || s.kind === 'link')) teachKind(next, s, null, s.kind, lesson().confirm);
   }
   pruneTerms(next, 1);
@@ -2543,6 +2551,17 @@ export function learnKindFromCorrection(product, fromKind, toKind, prefs) {
   return next;
 }
 
+// What a word was taught as a kind, beside how often posts with it went into your collections (LAB.kindPlaces).
+// A post in a collection is a plain link, but filing one there never taught that: a move or a kept
+// suggestion teaches words for the collection only, and an imported post, stored as a product, taught no
+// kind at all. So a word filed a dozen times in AI and twice in Workouts still said "workout". The
+// collection's own words already hold that count: nothing new is stored, and a library that has learned
+// for months has it at once.
+const kindEntry = (kinds = {}, places) => {
+  const filed = places ? Math.min(kindsCap(), positiveTotal(places)) : 0;
+  return filed > (kinds.link || 0) ? { ...kinds, link: filed } : kinds;
+};
+
 // The kind your past posts say this one is, with the words that said it, or null.
 export function learnedKindOf(product, prefs) {
   const learned = prefs?.learnedKinds || {};
@@ -2555,23 +2574,18 @@ export function learnedKindOf(product, prefs) {
   if (who) grams.add(who);
   const score = {};
   const why = {};
+  const places = LAB.kindPlaces ? prefs?.learnedKeywords || {} : {};
   for (const g of grams) {
-    if ((g !== who && !learnable(g)) || !learned[g]) continue;
-    for (const k of Object.keys(learned[g])) {
-      const w = learnedWeight(learned[g], k);
-      if (!(w > 0) || (g !== who && kindShare(learned[g], k) < (LAB.kindShare ?? KIND_WORD_SHARE))) continue;
+    if ((g !== who && !learnable(g)) || (!learned[g] && !places[g])) continue;
+    const entry = kindEntry(learned[g], places[g]);
+    for (const k of Object.keys(entry)) {
+      const w = learnedWeight(entry, k);
+      if (!(w > 0) || (g !== who && kindShare(entry, k) < KIND_WORD_SHARE)) continue;
       score[k] = (score[k] || 0) + w;
       (why[k] ||= []).push([g, w]);
     }
   }
   const [top, second] = Object.entries(score).sort((a, b) => b[1] - a[1]);
-  if (top && LAB.kindMin && top[1] < LAB.kindMin) return null;
-  if (top && LAB.kindTopic && hasTopic({ title: product.title, description: product.description }, ['AI', 'Programming'])) return null;
-  if (top && LAB.kindWords) {
-    const words = why[top[0]].map(([g]) => g).filter((g) => !g.includes(' '));
-    const lead = new Set(tokenize(product.title || '').map(stem));
-    if (!words.includes(who) && (words.length < LAB.kindWords || (LAB.kindLead && !words.some((g) => lead.has(g))))) return null;
-  }
   if (!top || !LEARNED_KINDS.has(top[0]) || top[1] < KIND_MIN_SCORE || (second && second[1] > top[1] * 0.5)) return null;
   return { kind: top[0], score: top[1], words: why[top[0]].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([g]) => g) };
 }

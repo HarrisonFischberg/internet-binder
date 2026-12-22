@@ -47,6 +47,9 @@ export async function rolling(data, { to = '9999', learnFrom = (lessons) => less
   const fresh = cases.filter((c) => day(c.at) > first && day(c.at) < to);
   const cols = Array.isArray(data.collections) ? data.collections : Object.values(data.collections || {});
   const idOf = new Map(cols.map((c) => [c.name, c.id]));
+  // The kind each save is stored with: an imported post in a collection is often still a 'product', and that
+  // is what the app's one lesson from the library saw (so it never learned "this isn't a workout" from it).
+  const kindNow = new Map((Array.isArray(data.items) ? data.items : Object.values(data.items || {})).map((i) => [i.id, i.kind || 'product']));
   const born = new Map(cols.map((c) => [c.id, String(c.createdAt || '')]));
   for (const c of past) if (c.want.collection) born.set(idOf.get(c.want.collection), '');
   const rows = [];
@@ -56,7 +59,7 @@ export async function rolling(data, { to = '9999', learnFrom = (lessons) => less
   globalThis.Date = SavedDate;
   try {
     clock = RealDate.parse(past[past.length - 1].at);
-    const lessons = past.map((c) => ({ ...sharedProduct(c.evidence, 'page'), host: 'www.instagram.com', collectionId: c.want.collection ? idOf.get(c.want.collection) : null, kind: c.want.view || 'link', checked: c.checked }));
+    const lessons = past.map((c) => ({ ...sharedProduct(c.evidence, 'page'), host: 'www.instagram.com', collectionId: c.want.collection ? idOf.get(c.want.collection) : null, kind: c.want.view || kindNow.get(c.id), checked: c.checked }));
     const exists = new Set(library.collections.filter((c) => day(born.get(c.id)) <= first).map((c) => c.id));
     const { store, db } = await libraryFor({ collections: library.collections.filter((c) => exists.has(c.id)), prefs: learnFromSaves(learnFrom(lessons), emptyPrefs()) });
     const make = async (c) => {
@@ -105,6 +108,7 @@ export async function rolling(data, { to = '9999', learnFrom = (lessons) => less
   return rows;
 }
 
+const wordsOf = (reason) => [...String(reason).matchAll(/“([^”]*)”/g)].map((m) => m[1]).filter((w) => !w.startsWith('@')).join(', ');
 const count = (rows) => ({ n: rows.length, right: 0, review: 0, wrong: 0, ...Object.fromEntries(['right', 'review', 'wrong'].map((k) => [k, rows.filter((r) => r.landed === k).length])) });
 // Save by save, b against a: [saves that changed, by "from>to"], e.g. { 'wrong>review': 3, 'right>review': 1 }.
 export function paired(a, b) {
@@ -141,7 +145,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
       console.log(line(g, rows.filter(keep)));
       if (base) console.log(`    against ${names[0]}: ${JSON.stringify(paired(base.filter(keep), rows.filter(keep)))}`);
     }
-    if (args.causes && !base) for (const r of rows.filter((x) => x.landed === 'wrong')) console.log(`  ${day(r.at)} ${r.yours ? 'yours    ' : 'unchecked'} ${r.want} -> ${r.got}  ${r.confidence} ${evidenceOf(r.reason)}`);
+    if (args.causes && !base) for (const r of rows.filter((x) => x.landed === 'wrong')) console.log(`  ${day(r.at)} ${r.yours ? 'yours    ' : 'unchecked'} ${r.want} -> ${r.got}  ${r.confidence} ${evidenceOf(r.reason)}${args.words ? ` ${wordsOf(r.reason)}` : ''}`);
     base ||= rows;
   }
 }
