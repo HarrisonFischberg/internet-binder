@@ -338,7 +338,7 @@ export function makeItem(input = {}) {
     relatedItemId: typeof input.relatedItemId === 'string' && /^[A-Za-z0-9_-]{4,64}$/.test(input.relatedItemId) ? input.relatedItemId : null,
     // Schema 3: what was captured, which fields the person edited, how far the save got, and the Trash.
     originalTitle: sanitizeText(decodeEntities(input.originalTitle), 200) || sanitizeText(decodeEntities(input.title), 200),
-    userFields: uniqStrings(input.userFields, 20).filter((f) => USER_FIELDS.includes(f) || f === 'collectionId'),
+    userFields: uniqStrings(input.userFields, 20).filter((f) => USER_FIELDS.includes(f) || f === 'collectionId' || (f === 'details' && (kind === 'recipe' || kind === 'workout'))),
     captureState: CAPTURE_STATES.includes(input.captureState) ? input.captureState : 'complete',
     captureError: sanitizeText(input.captureError, 200),
     // When your AI provider last read the save to work out what it is (src/shared/understand.js).
@@ -884,6 +884,7 @@ export function createStore(kv, db = memoryRecordBackend()) {
         // A kind you picked is read again by your AI provider, for that kind's details.
         const rekinded = by === 'user' && 'kind' in patch && patch.kind !== existing.kind;
         if (rekinded) rekindedFrom = existing.kind;
+        if ('kind' in patch && patch.kind !== existing.kind && by !== 'undo') userFields.delete('details');
         return makeItem({ ...existing, ...patch, id, createdAt: existing.createdAt, userFields: [...userFields], ...(rekinded ? { understoodAt: null } : {}) });
       });
       if (!next) throw new Error('Item not found');

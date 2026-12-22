@@ -2,6 +2,7 @@
 //   node replica/tools/cdp_screens.mjs <extensionDir> <outDir> [--browser path]
 // 1. Dashboard (#review, #all) with the sample library, for modern/moss/minimal × light/dark.
 // 2. The in-page capture card (src/content/toast.js + tokens-content.js, unmodified) on a stand-in page.
+import { connect } from './cdp.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -22,16 +23,6 @@ const proc = spawn(BROWSER, [`--user-data-dir=${profile}`, `--remote-debugging-p
 async function json(path, opts) {
   for (let i = 0; i < 60; i++) { try { return await (await fetch(`http://127.0.0.1:${PORT}${path}`, opts)).json(); } catch { await sleep(500); } }
   throw new Error('DevTools endpoint did not come up');
-}
-function connect(wsUrl) {
-  const ws = new WebSocket(wsUrl);
-  let id = 0;
-  const pending = new Map();
-  ws.onmessage = (ev) => { const m = JSON.parse(ev.data); if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.reject(new Error(m.error.message)) : p.resolve(m.result); } };
-  const ready = new Promise((r) => { ws.onopen = r; });
-  const send = async (method, params = {}) => { await ready; return new Promise((res, rej) => { const i = ++id; pending.set(i, { resolve: res, reject: rej }); ws.send(JSON.stringify({ id: i, method, params })); }); };
-  const evaluate = async (expression) => { const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text); return r.result.value; };
-  return { send, evaluate, close: () => ws.close() };
 }
 async function shot(page, file, clip) {
   const r = await page.send('Page.captureScreenshot', { format: 'png', ...(clip ? { clip: { ...clip, scale: 1 } } : {}) });

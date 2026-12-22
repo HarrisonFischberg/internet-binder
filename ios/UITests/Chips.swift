@@ -8,7 +8,7 @@ extension XCUIApplication {
         _ = chip.waitForExistence(timeout: 5)
         let screen = windows.firstMatch.frame
         let origin = coordinate(withNormalizedOffset: .zero)
-        for _ in 0..<12 where chip.exists && !screen.insetBy(dx: 8, dy: 0).contains(chip.frame) {
+        for _ in 0..<12 where chip.exists && !screen.insetBy(dx: 8, dy: 0).contains(CGPoint(x: chip.frame.midX, y: chip.frame.midY)) {
             // Drag along the chip row itself (a swipe on the query lands on the page's own scroll view).
             let y = chip.frame.midY, left = chip.frame.minX < screen.minX
             let from = origin.withOffset(CGVector(dx: screen.width * (left ? 0.25 : 0.75), dy: y))

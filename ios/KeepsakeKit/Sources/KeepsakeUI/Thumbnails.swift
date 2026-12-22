@@ -120,12 +120,5 @@ public final class ThumbnailStore: @unchecked Sendable {
               ] as CFDictionary) else { return nil }
         return UIImage(cgImage: cg)
     }
-
-    static func downscale(_ image: UIImage, to side: CGFloat) -> UIImage {
-        let scale = min(1, side / max(image.size.width, image.size.height))
-        guard scale < 1 else { return image }
-        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-        return UIGraphicsImageRenderer(size: size).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
-    }
 }
 #endif

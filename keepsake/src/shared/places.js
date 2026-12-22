@@ -134,9 +134,11 @@ export function placeNamed(item = {}) {
   const d = item.details || {};
   const raw = String(item.title || '').trim();
   const title = norm(raw);
-  if (!title) return false;
+  if (!raw) return false;
   // A name you typed or kept in Fix is the place's name, even when the post's caption starts with it.
   if ((item.userFields || []).includes('title')) return true;
+  if (/^(?:(?:apple |google )?maps|dropped pin|marked location|pinned location|maps\.app\.goo\.gl)$/i.test(raw) || /^https?:\/\//i.test(raw) || /^-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?$/.test(raw)) return false;
+  if (!title && !/\p{L}/u.test(raw)) return false;
   if (genericTitle(raw) || /^(?:instagram|instagram post|reel by|post by)\b/.test(title) || looksLikeAddress(raw)) return false;
   const parts = raw.split(/\s*,\s*/);
   if (parts.length >= 2 && parts.length <= 3 && (stateCode(parts[parts.length - 1]) || stateFromCity(parts[0])) && !/\d/.test(raw)) return false;
@@ -144,7 +146,7 @@ export function placeNamed(item = {}) {
   // A street makes it one place; a pin alone doesn't (a lookup can pin a whole city).
   if (d.address) return true;
   const caption = norm(item.instagram?.caption || (item.type === 'instagram' ? item.description : ''));
-  if (caption && caption.startsWith(title.slice(0, 40))) return false;
+  if (title && caption && caption.startsWith(title.slice(0, 40))) return false;
   return true;
 }
 

@@ -33,6 +33,10 @@ struct PlacesScreen: View {
                     // At accessibility sizes Select drops below the title, so the subtitle gets the full width.
                     (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 4)) : AnyLayout(HStackLayout(alignment: .center))) {
                         ScreenHeader(title: "Places", subtitle: subtitle)
+                        if mode == .review, !selecting, !searching, let review = view?.review, !review.isEmpty {
+                            FindOnMapButton(reviewIDs: review.map(\.item.id))
+                                .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
+                        }
                         if mode != .map && !shownPlaces.isEmpty { HeaderSelectButton(selecting: $selecting, selected: $selected) }
                     }
                     SegmentedTabs(Mode.allCases.map { m in (m, m == .review && waiting > 0 ? "Review \(waiting)" : m.rawValue) }, selection: $mode)
@@ -110,7 +114,12 @@ struct PlacesScreen: View {
     private var list: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 18, pinnedViews: [.sectionHeaders]) {
-                if view != nil, hits != nil, listGroups.isEmpty {
+                if hits != nil, !reviewList.isEmpty {
+                    Button { mode = .review } label: {
+                        Label("Show matches in Review (\(reviewList.count))", systemImage: "arrow.right.circle")
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(t.accent).frame(minHeight: 44)
+                    }
+                } else if view != nil, hits != nil, listGroups.isEmpty {
                     EmptyNote(symbol: "magnifyingglass", text: "No places match “\(query.trimmingCharacters(in: .whitespaces))”.")
                 } else if let view, view.groups.isEmpty {
                     EmptyNote(symbol: "mappin.and.ellipse", text: waiting > 0
@@ -223,6 +232,9 @@ struct PlacesScreen: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(place.title).font(KSFont.name(.headline)).foregroundStyle(t.ink).lineLimit(2)
                 if !detail.isEmpty { Text(detail).font(.subheadline).foregroundStyle(t.inkMuted).lineLimit(2) }
+                if let street = place.details?["address"]?.string, !street.isEmpty {
+                    Text(street).font(.footnote).foregroundStyle(t.inkMuted).lineLimit(2)
+                }
             }
             Spacer(minLength: 0)
             if place.status == "done" {
@@ -238,42 +250,46 @@ struct PlacesScreen: View {
     // MARK: map
 
     private var map: some View {
-        PlacesMap(places: listGroups.flatMap { $0.cities.flatMap(\.items) }, waiting: waiting, onReview: { mode = .review }, findOnMap: true)
+        PlacesMap(places: allPlaces.filter { keep($0) }, waiting: waiting, onReview: { mode = .review }, findOnMap: true)
     }
 
     // MARK: review
 
     private var review: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                if waiting == 0 {
-                    EmptyNote(symbol: "checkmark.circle", text: "Every place has a name and a state.")
-                } else if hits != nil && reviewList.isEmpty {
-                    EmptyNote(symbol: "magnifyingglass", text: "No places waiting in Review match “\(query.trimmingCharacters(in: .whitespaces))”.")
-                }
-                ForEach(reviewList, id: \.item.id) { w in
-                    if selecting {
-                        let on = selected.contains(w.item.id)
-                        Button {
-                            Haptic.checked()
-                            if on { selected.remove(w.item.id) } else { selected.insert(w.item.id) }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(w.item.title).font(KSFont.name(.headline)).foregroundStyle(t.ink).lineLimit(2)
-                                Text(Self.reasonLine(w)).font(.footnote).foregroundStyle(t.stamp)
-                            }
-                            .padding(14).padding(.trailing, 44).frame(maxWidth: .infinity, alignment: .leading).ksSurface()
-                            .selectionCheck(on, alignment: .trailing)
+        // Native list swipes let the scroll view arbitrate vertical drags before a card activates.
+        List {
+            if waiting == 0 {
+                EmptyNote(symbol: "checkmark.circle", text: "Every place has a name and a state.")
+            } else if hits != nil && reviewList.isEmpty {
+                EmptyNote(symbol: "magnifyingglass", text: "No places waiting in Review match “\(query.trimmingCharacters(in: .whitespaces))”.")
+            }
+            ForEach(reviewList, id: \.item.id) { w in
+                if selecting {
+                    let on = selected.contains(w.item.id)
+                    Button {
+                        Haptic.checked()
+                        if on { selected.remove(w.item.id) } else { selected.insert(w.item.id) }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(w.item.title).font(KSFont.name(.headline)).foregroundStyle(t.ink).lineLimit(2)
+                            Text(Self.reasonLine(w)).font(.footnote).foregroundStyle(t.stamp)
                         }
-                        .buttonStyle(PressStyle())
-                        .accessibilityLabel(w.item.title)
-                    } else {
-                        reviewRow(w)
+                        .padding(14).padding(.trailing, 44).frame(maxWidth: .infinity, alignment: .leading).ksSurface()
+                        .selectionCheck(on, alignment: .trailing)
                     }
+                    .buttonStyle(PressStyle())
+                    .accessibilityLabel(w.item.title)
+                } else {
+                    reviewRow(w)
                 }
             }
-            .padding(.horizontal, 20).padding(.bottom, selecting ? 140 : 40)
+            .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .contentMargins(.bottom, selecting ? 140 : 40, for: .scrollContent)
         .clearsTabBar()
         .scrollDismissesKeyboard(.immediately)
     }
@@ -302,7 +318,9 @@ struct PlacesScreen: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(PressStyle())
+            .navigationLinkIndicatorVisibility(.hidden)
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("placeReviewCard")
             .accessibilityHint("Opens the save")
             // The places it could be come first: picking one is what this card is waiting for.
             if let choices = w.choices, !choices.isEmpty { choiceList(choices, place: w.item) }
@@ -317,7 +335,12 @@ struct PlacesScreen: View {
         }
         .padding(14).ksSurface()
         .contextMenu { SaveMenu(save: save) { startSelecting(w.item.id) } }
-        .swipeToDelete { Task { await model.trash(save) } }
+        .swipeActions(edge: .trailing) {
+            Button("Delete", systemImage: "trash", role: .destructive) {
+                Task { await model.trash(save) }
+            }
+            .accessibilityLabel("Move to Trash")
+        }
     }
 
     private func reviewThumb(_ save: Save) -> some View {
@@ -485,21 +508,39 @@ struct PlaceFixSheet: View {
     @Environment(LibraryModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
+    @State private var street = ""
+    @State private var postalCode = ""
+    @State private var keepPin = false
     @State private var city = ""
     @State private var region = ""
     @State private var country = ""
     @State private var failed = false
+
+    private var addressChanged: Bool {
+        street != (save.details?["address"]?.string ?? "") || postalCode != (save.details?["postalCode"]?.string ?? "")
+            || city != (save.details?["locality"]?.string ?? "") || region != (save.details?["region"]?.string ?? "")
+            || country != (save.details?["country"]?.string ?? "")
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("Place") { TextField("Name", text: $name) }
                 Section("Where") {
+                    TextField("Street address", text: $street).textContentType(.streetAddressLine1)
                     TextField("City", text: $city).textContentType(.addressCity)
                     TextField("State or region", text: $region).textContentType(.addressState)
+                    TextField("Postal code", text: $postalCode).textContentType(.postalCode)
                     TextField("Country", text: $country).textContentType(.countryName)
                 }
                 .textInputAutocapitalization(.words)
+                if addressChanged, save.placePin != nil {
+                    Section {
+                        Toggle("Keep existing map pin", isOn: $keepPin)
+                    } footer: {
+                        Text("The pin points to the previous address. Keep it only if the location is the same.")
+                    }
+                }
             }
             .navigationTitle("Fix place")
             .navigationBarTitleDisplayMode(.inline)
@@ -512,18 +553,32 @@ struct PlaceFixSheet: View {
                             if case .object(let o)? = save.details {
                                 for (k, v) in o { details[k] = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(v), options: .fragmentsAllowed)) ?? NSNull() }
                             }
+                            if addressChanged {
+                                details["lookup"] = nil
+                                if !keepPin {
+                                    details["lat"] = nil
+                                    details["lng"] = nil
+                                }
+                            }
+                            details["address"] = street
+                            details["postalCode"] = postalCode
                             details["locality"] = city
                             details["region"] = region
                             details["country"] = country
                             // Yours: Read again, AI and lookups leave the name and place alone, and a name
                             // you keep as it was still counts as the place's name.
                             details["source"] = "you"
-                            do { try await model.library?.update(save.id, ["title": name, "details": details, "userFields": ["title"]]) } catch {
+                            var patch: [String: Any] = ["title": name, "details": details, "userFields": ["title"]]
+                            if addressChanged || name != save.title {
+                                patch["placeChoices"] = []
+                                patch["placeResolution"] = NSNull()
+                            }
+                            do { try await model.library?.update(save.id, patch) } catch {
                                 Haptic.refused()
                                 failed = true
                                 return
                             }
-                            model.refresh()
+                            await model.reload()
                             Haptic.settled()
                             done()
                             dismiss()
@@ -534,6 +589,8 @@ struct PlaceFixSheet: View {
             }
             .onAppear {
                 name = save.title
+                street = save.details?["address"]?.string ?? ""
+                postalCode = save.details?["postalCode"]?.string ?? ""
                 city = save.details?["locality"]?.string ?? ""
                 region = save.details?["region"]?.string ?? ""
                 country = save.details?["country"]?.string ?? ""
@@ -542,8 +599,7 @@ struct PlaceFixSheet: View {
         }
         .presentationDetents([.medium, .large])
         // What you typed isn't lost to a stray swipe down: Cancel or Save closes it.
-        .interactiveDismissDisabled(name != save.title || city != (save.details?["locality"]?.string ?? "")
-                                    || region != (save.details?["region"]?.string ?? "") || country != (save.details?["country"]?.string ?? ""))
+        .interactiveDismissDisabled(name != save.title || addressChanged)
     }
 }
 
@@ -579,9 +635,8 @@ struct PlacesMap: View {
 
     private var pinned: [(Save, CLLocationCoordinate2D)] {
         places.compactMap { s in
-            guard let lat = s.details?["lat"]?.number, let lng = s.details?["lng"]?.number,
-                  (-90...90).contains(lat), (-180...180).contains(lng) else { return nil }
-            return (s, CLLocationCoordinate2D(latitude: lat, longitude: lng))
+            guard let pin = s.placePin else { return nil }
+            return (s, pin)
         }
     }
 
@@ -802,7 +857,19 @@ struct PinCluster: Identifiable {
 struct FindOnMapButton: View {
     @Environment(LibraryModel.self) private var model
     @Environment(\.ks) private var t
-    @State private var ids: [String] = []
+    // Review retries the full queue, including places already attempted from Map.
+    var reviewIDs: [String]? = nil
+    @State private var mapIDs: [String] = []
+    private var ids: [String] { reviewIDs ?? mapIDs }
+    private var reviewing: Bool { reviewIDs != nil }
+    private var title: String {
+        if reviewing { return "Fix with AI" }
+        return ids.count == 1 ? "Find 1 place on the map" : "Find \(ids.count.formatted()) places on the map"
+    }
+    private var question: String {
+        guard reviewing else { return title + "?" }
+        return ids.count == 1 ? "Fix 1 place in Review?" : "Fix all \(ids.count.formatted()) places in Review?"
+    }
     @State private var lookupsOn = true
     @State private var asking = false
 
@@ -810,36 +877,45 @@ struct FindOnMapButton: View {
         // A real container: on a Group the .task below would ride on the button and never run while it's hidden.
         ZStack {
             if !ids.isEmpty && model.aiRun == nil {
-                Button { Haptic.detent(); asking = true } label: {
-                    Label(ids.count == 1 ? "Find 1 place on the map" : "Find \(ids.count.formatted()) places on the map", systemImage: "sparkles")
+                Button {
+                    Haptic.detent()
+                    Task {
+                        guard let settings = try? await model.library?.settings() else {
+                            model.show("Couldn’t load place settings. Try again.")
+                            return
+                        }
+                        lookupsOn = (settings["lookups"] as? [String: Any])?["places"] as? Bool ?? false
+                        asking = true
+                    }
+                } label: {
+                    Label(title, systemImage: "sparkles")
                         .font(.subheadline.weight(.semibold)).foregroundStyle(t.onAccent).monospacedDigit()
-                        .padding(.horizontal, 18).frame(minHeight: 48)
+                        .padding(.horizontal, reviewing ? 12 : 18).frame(minHeight: reviewing ? 44 : 48)
                         .background(t.accent, in: Capsule())
                         .shadow(color: .black.opacity(0.25), radius: 6, y: 3)
                         .contentShape(Capsule())
                 }
                 .buttonStyle(PressStyle())
-                .accessibilityIdentifier("findOnMap")
-                .accessibilityHint("Reads each place with no pin and puts the ones it's sure of on the map.")
-                .confirmationDialog(ids.count == 1 ? "Find 1 place on the map?" : "Find \(ids.count.formatted()) places on the map?", isPresented: $asking, titleVisibility: .visible) {
-                    Button(lookupsOn ? "Find \(ids.count == 1 ? "it" : "them")" : "Turn on OpenStreetMap and find") { start() }
+                .accessibilityIdentifier(reviewing ? "fixPlacesReview" : "findOnMap")
+                .accessibilityHint("Checks each place and adds confirmed locations to the map.")
+                .confirmationDialog(question, isPresented: $asking, titleVisibility: .visible) {
+                    Button(lookupsOn ? title : "Turn on OpenStreetMap and continue") { start() }
                 } message: {
                     Text(message)
                 }
             }
         }
         .task(id: "\(model.index.placesKey)|\(model.aiRun == nil)") {
-            guard model.aiRun == nil, let r = try? await model.library?.placesToMap() else { return }
-            ids = r.ids
-            lookupsOn = r.lookupsOn
+            guard !reviewing, model.aiRun == nil, let r = try? await model.library?.placesToMap() else { return }
+            mapIDs = r.ids
         }
     }
 
     private var message: String {
-        let reads = model.appleAI == .ready && !model.aiBackup ? "Apple Intelligence reads each post on this iPhone"
+        let reads = model.appleAI == .ready && (!reviewing || !model.aiBackup) ? "Apple Intelligence reads each post on this iPhone"
             : model.aiReady ? "Your AI reads each post" : "Each post is read"
         let minutes = max(1, Int((Double(ids.count) * 4 / 60).rounded()))
-        return reads + " for a name and city, then OpenStreetMap looks it up. Only places it confirms get a pin; if one could be several, you pick in Review."
+        return reads + " for missing details. OpenStreetMap receives the name, city and street when known. Only places it confirms get a pin; if one could be several, you pick in Review."
             + (lookupsOn ? "" : " Turns on OpenStreetMap in Settings.")
             + " About \(minutes) min."
     }
@@ -847,8 +923,11 @@ struct FindOnMapButton: View {
     private func start() {
         let todo = ids
         Task {
-            if !lookupsOn { try? await model.library?.updateSettings(["lookups": ["places": true]]) }
-            await model.findOnMap(todo)
+            if !lookupsOn {
+                do { try await model.library?.updateSettings(["lookups": ["places": true]]) }
+                catch { model.show("Couldn’t turn on place lookups. Try again."); return }
+            }
+            await model.findOnMap(todo, review: reviewing)
         }
     }
 }
@@ -857,10 +936,9 @@ extension LibraryModel {
     /// Find on the map, one place at a time (fill.js mapPlace) at OpenStreetMap's pace, with the bar at the
     /// bottom and Stop. Keeps going when you leave the app (BackgroundWork); what's left, or a place that
     /// wasn't found, is looked for again the next time you tap it (a place you changed, that is).
-    func findOnMap(_ ids: [String]) async {
+    func findOnMap(_ ids: [String], review: Bool = false) async {
         guard let lib = library, !ids.isEmpty, aiRun == nil else { return }
-        aiRun = AIRun(done: 0, total: ids.count, mapping: true)
-        workEnd = nil
+        beginAIWork(AIRun(done: 0, total: ids.count, mapping: true))
         if ids.count > 1 {
             BackgroundWork.shared.begin("map", title: "Finding your places", subtitle: "0 of \(ids.count)", total: ids.count) { [weak self] in
                 self?.aiRun?.cutOff = true
@@ -869,8 +947,8 @@ extension LibraryModel {
         }
         var pinned = 0, choose = 0, unclear = 0
         defer {
-            if let run = aiRun, run.total > 1 {
-                endWork(run, summary: Self.mapSummary(pinned: pinned, choose: choose, unclear: unclear), rest: "The rest wait: tap Find on the map to carry on.")
+            if let run = aiRun {
+                endWork(run, summary: Self.mapSummary(pinned: pinned, choose: choose, unclear: unclear), rest: review ? "Tap Fix with AI in Places Review to try again." : "Tap Find on the map to carry on.")
             }
             aiRun = nil
         }
@@ -878,9 +956,10 @@ extension LibraryModel {
             if aiRun?.stopping == true { break }
             aiRun?.current = [id]
             let title = index.byId[id]?.title ?? "A place"
-            let outcome = (try? await lib.mapPlace(id)) ?? "unclear"
+            let outcome = (try? await lib.mapPlace(id, review: review)) ?? "unclear"
             switch outcome {
             case "pinned": pinned += 1
+            case "existing": break
             case "choose": choose += 1
             default: unclear += 1
             }

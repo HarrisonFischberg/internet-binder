@@ -170,7 +170,8 @@ final class LibraryModel {
     var settingsProblem: String?
     /// Which screen presents it: Settings while its sheet is open (a cover can't go over a sheet from below).
     var workHost = WorkHost.root
-    enum WorkHost { case root, settings }
+    enum WorkHost { case root, settings, swipe }
+    var activeWorkHost: WorkHost { swipe == nil ? workHost : .swipe }
     /// Where Move to… can send saves (every Lifestyle view and collection), for the long-press menus.
     var destinations: [Destination] = []
     /// Saves waiting on "New collection…" from a Move to menu: RootView asks for the name, then moves them.
@@ -208,7 +209,17 @@ final class LibraryModel {
         do {
             // UI tests pass a name in KEEPSAKE_DB for a fresh library in the app's temporary folder.
             let name = ProcessInfo.processInfo.environment["KEEPSAKE_DB"]
-            let library = try Library(path: name.map { NSTemporaryDirectory() + $0 + ".sqlite" })
+            let path = name.map { NSTemporaryDirectory() + $0 + ".sqlite" }
+            let library: Library
+            #if DEBUG
+            if name != nil && UserDefaults.standard.bool(forKey: "simulatePlaceLookup") {
+                library = try Library(path: path, transport: SimulatedPlaceLookup())
+            } else {
+                library = try Library(path: path)
+            }
+            #else
+            library = try Library(path: path)
+            #endif
             self.library = library
             ThumbnailStore.shared.use(library)
             // A few indexed reads, so Home opens filled in rather than waiting on the whole library.
@@ -484,9 +495,8 @@ struct SaveIndex {
             // A place's name, area and pin too, so Places redraws as Find on the map pins them.
             if s.kind == "place" {
                 places.combine(s.title)
-                places.combine(s.details?["locality"]?.string)
-                places.combine(s.details?["region"]?.string)
-                places.combine(s.details?["lat"]?.number)
+                places.combine(s.details)
+                places.combine(s.placeChoices)
             }
         }
         placesKey = places.finalize()
@@ -502,3 +512,13 @@ extension String {
         return detector?.firstMatch(in: self, range: NSRange(startIndex..., in: self))?.url?.absoluteString
     }
 }
+
+#if DEBUG
+/// Let the UI test background and reopen an in-flight lookup without contacting a provider.
+private struct SimulatedPlaceLookup: NetworkTransport {
+    func send(_ request: URLRequest) async throws -> (status: Int, body: Data) {
+        try await Task.sleep(for: .seconds(12))
+        return (200, Data("[]".utf8))
+    }
+}
+#endif

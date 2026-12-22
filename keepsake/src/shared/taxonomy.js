@@ -216,7 +216,3 @@ export const STOPWORDS = new Set(('a an the and or of for to in on with by from 
   'premium quality original official authentic classic modern style design designer collection edition limited exclusive luxury cheap deal ' +
   'buy shop online store now today only save price reviews review rating stars item product products brand ' +
   'small medium large extra xl xs s m l xxl one two three 2 3 4 5 6 10 12 20 24 50 100 amazon com co uk us').split(/\s+/));
-
-export function taxonomyByKey(key) {
-  return DEFAULT_TAXONOMY.find((t) => t.key === key) || null;
-}

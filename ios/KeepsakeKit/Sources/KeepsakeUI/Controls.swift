@@ -295,18 +295,6 @@ extension View {
     }
 }
 
-/// Content fades into the table under floating bottom controls, so text never runs behind them.
-public struct BottomScrim: View {
-    @Environment(\.ks) private var t
-    public init() {}
-    public var body: some View {
-        LinearGradient(stops: [.init(color: t.table.opacity(0), location: 0), .init(color: t.table.opacity(0.94), location: 0.35), .init(color: t.table, location: 1)],
-                       startPoint: .top, endPoint: .bottom)
-            .frame(height: 170).offset(y: 30)
-            .allowsHitTesting(false)
-    }
-}
-
 /// Chips that wrap onto as many lines as they need (a destination picker, tags).
 public struct Flow: Layout {
     var spacing: CGFloat

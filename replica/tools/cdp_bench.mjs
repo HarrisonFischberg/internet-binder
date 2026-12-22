@@ -5,6 +5,7 @@
 //   node replica/tools/cdp_bench.mjs <extensionDir> <label> [--browser /Applications/Comet.app/Contents/MacOS/Comet] [--headed]
 //
 // Libraries come from replica/tools/make_test_library.mjs (~/.keepsake-test/keepsake-test-<n>.json).
+import { connect } from './cdp.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
@@ -33,24 +34,6 @@ async function json(path) {
   throw new Error('DevTools endpoint did not come up');
 }
 
-function connect(wsUrl) {
-  const ws = new WebSocket(wsUrl);
-  let id = 0;
-  const pending = new Map();
-  ws.onmessage = (ev) => {
-    const m = JSON.parse(ev.data);
-    if (m.id && pending.has(m.id)) { const { resolve, reject } = pending.get(m.id); pending.delete(m.id); m.error ? reject(new Error(m.error.message)) : resolve(m.result); }
-  };
-  const ready = new Promise((r) => { ws.onopen = r; });
-  const send = async (method, params = {}) => { await ready; return new Promise((resolve, reject) => { const i = ++id; pending.set(i, { resolve, reject }); ws.send(JSON.stringify({ id: i, method, params })); }); };
-  const evaluate = async (expression, timeout = 600000) => {
-    const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, timeout });
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
-    return r.result.value;
-  };
-  return { send, evaluate, close: () => ws.close() };
-}
-
 async function main() {
   const version = await json('/json/version');
   // Find the extension id from its service worker.
@@ -63,7 +46,7 @@ async function main() {
   if (!id) throw new Error('Extension service worker not found: did the browser accept --load-extension?');
   const dash = `chrome-extension://${id}/src/dashboard/dashboard.html`;
   const target = await (await fetch(`http://127.0.0.1:${PORT}/json/new?${encodeURIComponent(dash + '#all')}`, { method: 'PUT' })).json();
-  const page = connect(target.webSocketDebuggerUrl);
+  const page = connect(target.webSocketDebuggerUrl, 600000);
   await page.send('Runtime.enable');
   await page.send('Page.enable');
   // Records when the first card (or an empty state) is in the DOM, measured from navigation start.

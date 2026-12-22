@@ -332,6 +332,33 @@
       const col = await store.getCollection(target);
       return col ? col.name : 'collection';
     },
+    // Merge only fields the editor changed. Write the entire edit in one record update.
+    async editSave(id, changes) {
+      const item = await store.getItem(id);
+      if (!item || item.deletedAt) throw new Error('Save no longer available');
+      const patch = {};
+      for (const key of ['title', 'note']) if (key in changes) patch[key] = changes[key];
+      const fields = ['ingredients', 'steps', 'exercises'].filter(k => k in changes);
+      if (fields.length) {
+        const d = { ...item.details };
+        for (const k of fields) {
+          if (item.kind !== (k === 'exercises' ? 'workout' : 'recipe') || !Array.isArray(changes[k])) throw new Error('Invalid edit for this save');
+          d[k] = changes[k];
+        }
+        for (const key of ['drafted', 'screenshotFields']) if (d[key]) d[key] = d[key].filter(k => !fields.includes(k));
+        if (d.source === 'ai-draft' && !d.drafted?.length) d.source = 'you';
+        if (d.source === 'screenshot' && Array.isArray(d.screenshotFields) && !d.screenshotFields.length) d.source = 'you';
+        // Keep the source of untouched lines, including linked recipe attribution.
+        if (item.kind === 'workout' || (!d.basedOn && ['ingredients', 'steps'].every(k => fields.includes(k) || !d[k]?.length))) d.source = 'you';
+        patch.details = K.kinds.sanitizeDetails(item.kind, d);
+        for (const k of fields) {
+          if (patch.details[k].length !== changes[k].length) throw new Error('Some rows could not be saved');
+        }
+        patch.userFields = ['details'];
+      }
+      await store.updateItem(id, patch);
+      return true;
+    },
     // Everything a save's own screen needs, formatted by Chrome's code: exercises (formatExercise),
     // goals with progress, the maps links (mapsLinks: built from what's saved, nothing looked up).
     async detail(id) {
@@ -348,13 +375,15 @@
       // Where the card's details came from (dashboard.js's labels), and what your AI provider drafted
       // because the save didn't say it ("AI draft" beside those headings).
       const SOURCE = {
-        recipe: { page: 'Recipe from the page', caption: 'Recipe from the caption', you: 'Recipe added by you', ai: 'Recipe read by AI', 'ai-draft': 'Drafted by AI: check it before you cook', web: '' },
-        workout: { page: 'Exercises from the page', caption: 'Exercises from the caption', you: 'Exercises added by you', ai: 'Exercises read by AI', 'ai-draft': 'Exercises drafted by AI: check them before you train' },
+        recipe: { screenshot: 'Recipe from a screenshot', page: 'Recipe from the page', caption: 'Recipe from the caption', you: 'Recipe added by you', ai: 'Recipe read by AI', 'ai-draft': 'Drafted by AI: check it before you cook', web: '' },
+        workout: { screenshot: 'Exercises from a screenshot', page: 'Exercises from the page', caption: 'Exercises from the caption', you: 'Exercises added by you', ai: 'Exercises read by AI', 'ai-draft': 'Exercises drafted by AI: check them before you train' },
         place: { page: 'Details from the page', 'maps-link': 'From a maps link', you: 'Added by you', ai: 'Details found by AI' },
       };
       // A recipe from a link you added says where it's from itself (basedOn below), so no label repeats it.
       const linked = item.kind === 'recipe' && d.basedOn?.url && d.source !== 'web';
       out.sourceLabel = linked ? '' : SOURCE[item.kind]?.[d.source] || '';
+      if (d.screenshotFields?.length && d.source !== 'screenshot') out.sourceLabel = [out.sourceLabel, 'Includes screenshot text'].filter(Boolean).join(' · ');
+      if (item.userFields?.includes('details') && d.source !== 'you') out.sourceLabel = 'Edited by you';
       out.drafted = Array.isArray(d.drafted) ? d.drafted : [];
       // A recipe your provider found online because the post never wrote one down: the page it's based on.
       // linked: the page you pointed it to yourself (Import recipe from a link); readByAI: AI read it from that page.
@@ -480,9 +509,9 @@
     },
     // One place for Find on the map (fill.js mapPlace), on the device's AI (your key only stands in when
     // Apple Intelligence isn't there), at OpenStreetMap's pace across the whole run.
-    async mapPlace(id) {
+    async mapPlace(id, review = false) {
       mapDeps ||= { ...fillDeps(), deviceOnly: true };
-      const r = await K.fill.mapPlace(store, id, mapDeps);
+      const r = await K.fill.mapPlace(store, id, review ? { ...mapDeps, deviceOnly: false, review: true } : mapDeps);
       if (!r) return { outcome: 'unclear', title: '' };
       const raw = await store.backend.get(['keepsake_ios_map_tried']);
       const tried = raw.keepsake_ios_map_tried || {};
@@ -555,7 +584,7 @@
     // fields stay.
     // deviceOnly: readOnDevice's own run, which never uses your key. auto: that run is the sweep on each
     // open, not your tap, so it picks collections only with AI files new saves on (filing.js autoFiles).
-    async fixWithAI(ids, { deviceOnly = false, auto = false } = {}) {
+    async fixWithAI(ids, { deviceOnly = false, auto = false, mapPlaces = false } = {}) {
       const settings = await store.getSettings();
       const files = !auto || K.filing.autoFiles(settings);
       const key = K.provider.keyFor(settings, await store.getSecret('aiApiKey'), { deviceOnly });
@@ -580,6 +609,19 @@
         if (r && K.kinds.hasOwnView(r.kind)) {
           report.checked++;
           if (r.changed) changed.add(it.id);
+          // Share the map lookup throttle across chunks and keep verified pins in this run's Undo.
+          if (mapPlaces && r.kind === 'place' && settings.lookups?.places) {
+            const place = await store.getItem(it.id);
+            if (place && place.details?.lat == null) {
+              mapDeps ||= { ...fillDeps(), deviceOnly: true };
+              try {
+                const pin = await K.placeResolve.resolvePlaceSave(store, it.id, { ...mapDeps, deviceOnly, runId });
+                if (pin?.changed) changed.add(it.id);
+              } catch {
+                // Keep the classification. Places can retry an unavailable lookup later.
+              }
+            }
+          }
           if (r.moved) report.filed.push({ id: it.id, collection: K.kinds.kindInfo(r.kind).plural });
         } else if (K.kinds.kindOf((await store.getItem(it.id)) || it) !== 'product') {
           // A post or link: which of your collections it's about, with the words of the save that show it,

@@ -13,6 +13,7 @@
 //      replica/smoke/reports/<date>.md and .json.
 //
 // Polite by design: about 50 pages, one at a time, run occasionally by hand. Not a crawler.
+import { connect } from './cdp.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -37,19 +38,6 @@ const proc = spawn(BROWSER, [`--user-data-dir=${profile}`, `--remote-debugging-p
   '--no-first-run', '--no-default-browser-check', '--headless=new', '--window-size=1280,900', 'about:blank'], { stdio: 'ignore' });
 
 async function json(path, opts) { for (let i = 0; i < 60; i++) { try { return await (await fetch(`http://127.0.0.1:${PORT}${path}`, opts)).json(); } catch { await sleep(500); } } throw new Error('DevTools did not come up'); }
-function connect(u) {
-  const ws = new WebSocket(u); let id = 0; const pend = new Map();
-  ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id && pend.has(m.id)) { const p = pend.get(m.id); pend.delete(m.id); m.error ? p.reject(new Error(m.error.message)) : p.resolve(m.result); } };
-  const ready = new Promise((r) => { ws.onopen = r; });
-  const send = async (method, params = {}) => { await ready; return new Promise((res, rej) => { const i = ++id; pend.set(i, { resolve: res, reject: rej }); ws.send(JSON.stringify({ id: i, method, params })); }); };
-  const evaluate = async (expression, timeout = 20000) => {
-    const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, timeout });
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
-    return r.result.value;
-  };
-  return { send, evaluate, close: () => ws.close() };
-}
-
 // A page we can't read as a visitor would: a login wall, a bot check, an error page.
 const BLOCK_RE = /can.t be reached|err_[a-z_]+|access denied|are you a robot|verify (?:you are|that you're) (?:a )?human|press (?:&|and) hold|captcha|unusual traffic|log ?in to (?:continue|see)|sign up to see|you must log in|page not found|forbidden|blocked|something went wrong|attention required|just a moment/i;
 
@@ -73,7 +61,7 @@ async function main() {
   for (let i = 0; i < 40 && !extId; i++) { const t = (await json('/json/list')).find((x) => x.url.startsWith('chrome-extension://') && x.url.endsWith('/background.js')); if (t) extId = new URL(t.url).host; else await sleep(500); }
   if (!extId) throw new Error('the extension did not load');
   const dashT = await json(`/json/new?${encodeURIComponent(`chrome-extension://${extId}/src/dashboard/dashboard.html#home`)}`, { method: 'PUT' });
-  const dash = connect(dashT.webSocketDebuggerUrl);
+  const dash = connect(dashT.webSocketDebuggerUrl, 20000);
   await sleep(2500);
   const results = [];
   for (const site of sites) {
@@ -82,7 +70,7 @@ async function main() {
     let page = null;
     try {
       const t = await json(`/json/new?${encodeURIComponent(site.url)}`, { method: 'PUT' });
-      page = connect(t.webSocketDebuggerUrl);
+      page = connect(t.webSocketDebuggerUrl, 20000);
       await page.send('Page.enable');
       for (let i = 0; i < 30; i++) { await sleep(500); try { if ((await page.evaluate('document.readyState', 3000)) === 'complete') break; } catch { /* navigating */ } }
       await sleep(3500);

@@ -17,6 +17,7 @@ struct SaveDetailScreen: View {
     @State private var cooking = false
     @State private var goalSheet = false
     @State private var editing = false
+    @State private var fixingPlace = false
     @State private var destinations: [Destination] = []
     /// A place choice being saved (its index; -1 for None of these): its button shows progress, the rest wait.
     @State private var choosing: Int?
@@ -113,6 +114,22 @@ struct SaveDetailScreen: View {
             try? await model.library?.core.call("store.markOpened", [save.id])
             destinations = (try? await model.library?.destinations()) ?? []
         }
+        .sheet(isPresented: $fixingPlace) {
+            PlaceFixSheet(save: current) { Task { await reload() } }
+        }
+        .onChange(of: current.details?["ingredients"]?.array) { before, after in
+            // Match each occurrence once, even when the same ingredient appears twice.
+            var remaining = Set((before ?? []).indices)
+            var next = Set<Int>()
+            for (index, line) in (after ?? []).enumerated() {
+                if let old = remaining.filter({ before?[$0] == line }).min() {
+                    remaining.remove(old)
+                    if checked.contains(old) { next.insert(index) }
+                }
+            }
+            checked = next
+        }
+        .onChange(of: current.details) { Task { await reload() } }
         .sheet(isPresented: $editing) { EditSaveSheet(save: current) }
         .sheet(isPresented: $linkSheet) {
             RecipeLinkSheet(save: current) { Task { await reload() } }
@@ -141,19 +158,17 @@ struct SaveDetailScreen: View {
         if current.kind == "workout" { model.widgetsChanged() }
     }
 
-    /// Chrome's own link builder (kinds.js mapsLinks): from what's saved, nothing looked up.
-    private var mapsLink: URL? { (detail?.maps?.apple).flatMap(URL.init(string:)) }
     private var goal: GoalView? { detail?.goals.first { $0.progress.status == "active" } ?? detail?.goals.last }
 
     // MARK: hero
 
     @ViewBuilder private var hero: some View {
-        if current.kind == "place", let lat = d?["lat"]?.number, let lng = d?["lng"]?.number {
-            let pin = CLLocationCoordinate2D(latitude: lat, longitude: lng)
+        if current.kind == "place", let pin = current.placePin {
             VStack(spacing: 0) {
                 Map(initialPosition: .region(MKCoordinateRegion(center: pin, latitudinalMeters: 800, longitudinalMeters: 800))) {
                     Marker(current.title, coordinate: pin).tint(KindStyle("place").color)
                 }
+                .id([pin.latitude, pin.longitude])
                 .mapStyle(.standard(elevation: .flat, emphasis: .muted, pointsOfInterest: .excludingAll))
                 .frame(height: 280)
                 .overlay(alignment: .topTrailing) { Stamp(kind: "place", size: 44).padding(12) }
@@ -215,6 +230,32 @@ struct SaveDetailScreen: View {
             Text(current.title).font(KSFont.display()).foregroundStyle(t.ink).accessibilityAddTraits(.isHeader)
                 .fixedSize(horizontal: false, vertical: true)
             if let fact = current.fact, !fact.isEmpty { Text(fact).font(.subheadline).foregroundStyle(t.inkMuted) }
+            let summary = current.captureSummary
+            let editable = current.kind == "recipe" || current.kind == "workout"
+            if editable || summary.needsReview {
+                HStack(spacing: 12) {
+                    Label(summary.text, systemImage: summary.needsReview ? "info.circle" : "list.bullet")
+                        .font(.subheadline).foregroundStyle(t.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(summary.text)
+                        .accessibilityIdentifier("capture.summary")
+                    if editable {
+                        Spacer(minLength: 0)
+                        Button("Edit") { editing = true }
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(t.accent)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .accessibilityLabel("Edit details")
+                            .accessibilityIdentifier("edit.details")
+                    }
+                }
+            }
+            if current.kind == "article" || current.kind == "video" {
+                let author = d?["author"]?.string
+                let byline = [author == d?["siteName"]?.string || (d?["siteName"]?.string ?? "").isEmpty ? nil : author,
+                              d?["publishedOn"]?.string].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                if !byline.isEmpty { Text(byline).font(.subheadline).foregroundStyle(t.inkMuted) }
+            }
         }
     }
 
@@ -284,7 +325,7 @@ struct SaveDetailScreen: View {
     /// What your AI provider found the thing to be (understand.js understandProduct): the shop page's own
     /// facts first, then the provider's summary, labelled as its own words, then what the post said.
     @ViewBuilder private var productPanel: some View {
-        let brand = [d?["brand"]?.string, d?["category"]?.string].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let brand = [d?["brand"]?.string, d?["model"]?.string, d?["category"]?.string].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         let shopText = d?["shopDescription"]?.string ?? ""
         let specs = d?["specs"]?.array ?? []
         let features = d?["features"]?.array?.compactMap(\.string) ?? []
@@ -313,14 +354,15 @@ struct SaveDetailScreen: View {
                             Label(f, systemImage: "checkmark").font(reading).foregroundStyle(t.ink)
                         }
                         if !stock.isEmpty {
-                            Text(stock == "in_stock" ? "In stock" : "Out of stock").font(.subheadline.weight(.semibold))
+                            Text(stock == "in_stock" ? "In stock when checked" : "Out of stock when checked").font(.subheadline.weight(.semibold))
                                 .foregroundStyle(stock == "in_stock" ? KindStyle("product").color : t.inkMuted)
                         }
                     }
                 }
+                .textSelection(.enabled)
             }
             if !summary.isEmpty { aiSummary(summary) }
-            if let caption {
+            if let caption, caption != shopText {
                 VStack(alignment: .leading, spacing: 6) {
                     if !summary.isEmpty || !shopText.isEmpty {
                         Text(isInstagram || isXPost ? "The post said" : "Saved with it").font(.caption.weight(.semibold)).foregroundStyle(t.inkMuted)
@@ -511,12 +553,36 @@ struct SaveDetailScreen: View {
 
     private var placePanel: some View {
         VStack(alignment: .leading, spacing: 0) {
-            let address = [d?["address"]?.string, d?["locality"]?.string, d?["region"]?.string].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
-            if !address.isEmpty { ruled("mappin", address) }
-            if let hours = d?["hours"]?.array?.compactMap(\.string), !hours.isEmpty { ruled("clock", hours.joined(separator: "\n")) }
-            if let phone = d?["phone"]?.string, !phone.isEmpty { ruled("phone", phone) }
-            let what = [d?["cuisine"]?.string, d?["category"]?.string, d?["priceRange"]?.string].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-            if !what.isEmpty { ruled("fork.knife", what) }
+            if !current.placeAddress.isEmpty {
+                ruled("mappin", current.placeAddress).textSelection(.enabled)
+            }
+            let what = [d?["category"]?.string, d?["cuisine"]?.string, d?["priceRange"]?.string]
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+            if !what.isEmpty, what != current.fact { ruled("tag", what) }
+            if let phone = d?["phone"]?.string, !phone.isEmpty {
+                if let call = current.callURL {
+                    Button { openURL(call) } label: { ruled("phone", phone) }
+                        .accessibilityLabel("Call \(phone)")
+                } else {
+                    ruled("phone", phone).textSelection(.enabled)
+                }
+            }
+            if let website = current.webLink("website") {
+                Link(destination: website) { ruled("globe", website.host() ?? "Website") }
+            }
+            if let menu = current.webLink("menuUrl") {
+                Link(destination: menu) { ruled("menucard", "View menu") }
+            }
+            if let hours = d?["hours"]?.array?.compactMap(\.string), !hours.isEmpty {
+                ruled("clock", hours.joined(separator: "\n"))
+            }
+            Button { fixingPlace = true } label: {
+                Label("Fix place", systemImage: "mappin.and.ellipse")
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(t.accent).frame(minHeight: 44)
+            }
+            if let text = [current.instagram?.caption, current.description].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+                Text(text).font(reading).foregroundStyle(t.ink).lineSpacing(4).textSelection(.enabled)
+            }
         }
     }
 
@@ -693,7 +759,15 @@ struct SaveDetailScreen: View {
         if let host = current.host, !host.isEmpty {
             let ig = current.instagram
             let by = [ig?.creator.flatMap { $0.isEmpty ? nil : "@\($0)" }, ig?.postedAt.flatMap { $0.isEmpty ? nil : Self.postDate($0) }].compactMap { $0 }
-            Text((["Saved from \(host)"] + by).joined(separator: " · ")).font(.footnote).foregroundStyle(t.inkMuted)
+            let saved = (["Saved from \(host)"] + by).joined(separator: " · ")
+            if let link = current.sourceLink {
+                Link(destination: link) {
+                    Label(saved, systemImage: "arrow.up.right.square")
+                        .font(.footnote).foregroundStyle(t.accent).frame(minHeight: 44)
+                }
+            } else {
+                Text(saved).font(.footnote).foregroundStyle(t.inkMuted)
+            }
         }
     }
 
@@ -751,8 +825,8 @@ struct SaveDetailScreen: View {
         let url = current.url.flatMap(URL.init(string:))
         switch current.kind {
         case "place":
-            if let mapsLink {
-                return PrimarySlab("Directions", symbol: "arrow.triangle.turn.up.right.diamond.fill", kind: "place") { openURL(mapsLink) }
+            if let action = current.placeAction {
+                return PrimarySlab(action.title, symbol: action.symbol, kind: "place") { openURL(action.url) }
             }
             return url.map { u in PrimarySlab("Open", symbol: "safari", kind: "place") { openURL(u) } }
         case "recipe":
@@ -766,7 +840,7 @@ struct SaveDetailScreen: View {
         default:
             // A product your AI provider found the shop page for: that's where the dock goes; the picture
             // still opens the post.
-            if current.kind == "product", let shop = d?["shopUrl"]?.string.flatMap(URL.init(string:)), shop.scheme?.hasPrefix("http") == true {
+            if current.kind == "product", let shop = current.webLink("shopUrl") {
                 let name = d?["shopName"]?.string ?? ""
                 return PrimarySlab(name.isEmpty ? "Visit shop" : "Visit \(name)", symbol: "bag", kind: current.kind) { openURL(shop) }
             }
@@ -792,50 +866,208 @@ struct SaveDetailScreen: View {
 
     private var openTitle: String {
         switch current.kind {
-        case "video": "Watch"; case "article": "Read"; case "product": "Visit shop"; default: "Open"
+        case "video": "Watch"; case "article": "Read"; case "product": "Open source"; default: "Open"
         }
     }
 }
 
-/// Edit a save's title and note by hand. Edited fields are yours: AI and Lookups leave them alone.
+/// Keep a snapshot while editing. A background refresh must never mark untouched fields as user edits.
+private struct SaveDraft: Equatable {
+    var title, note, ingredients, steps: String
+    var exercises: [ExerciseDraft]
+
+    init(_ save: Save) {
+        title = save.title
+        note = save.note ?? ""
+        ingredients = save.details?["ingredients"]?.array?.compactMap(\.string).joined(separator: "\n") ?? ""
+        steps = save.details?["steps"]?.array?.compactMap(\.string).joined(separator: "\n") ?? ""
+        exercises = save.details?["exercises"]?.array?.map(ExerciseDraft.init) ?? []
+    }
+
+    static func lines(_ text: String) -> [String] {
+        text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    func patch(from original: Self) -> [String: Any] {
+        var patch: [String: Any] = [:]
+        if title != original.title { patch["title"] = title }
+        if note != original.note { patch["note"] = note }
+        if ingredients != original.ingredients { patch["ingredients"] = Self.lines(ingredients) }
+        if steps != original.steps { patch["steps"] = Self.lines(steps) }
+        if exercises != original.exercises { patch["exercises"] = exercises.map(\.record) }
+        return patch
+    }
+}
+
+private struct ExerciseDraft: Identifiable, Equatable {
+    let id = UUID()
+    var name, sets, reps, duration, rest, note: String
+
+    init(_ row: JSONValue) {
+        func value(_ key: String) -> String {
+            guard let number = row[key]?.number, let count = Int(exactly: number) else { return "" }
+            return String(count)
+        }
+        func range(_ key: String, _ upper: String) -> String {
+            [value(key), value(upper)].filter { !$0.isEmpty }.joined(separator: "–")
+        }
+        name = row["name"]?.string ?? row.string ?? ""
+        note = row["note"]?.string ?? ""
+        sets = value("sets")
+        reps = range("reps", "repsMax")
+        duration = value("durationSeconds")
+        rest = range("restSeconds", "restMaxSeconds")
+    }
+
+    private func amounts(_ text: String) -> [Int]? {
+        if text.isEmpty { return [] }
+        let parts = text.components(separatedBy: CharacterSet(charactersIn: "-–"))
+        let numbers = parts.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        guard numbers.count == parts.count, numbers.allSatisfy({ $0 > 0 }) else { return nil }
+        return numbers
+    }
+
+    var error: String? {
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Enter an exercise name." }
+        if name.utf16.count > 60 || note.utf16.count > 60 { return "Keep the name and note to 60 characters each." }
+        if !reps.isEmpty && !duration.isEmpty { return "Choose either reps or time." }
+        for (text, label, limit, range) in [(sets, "Sets", 20, false), (reps, "Reps", 500, true),
+                                           (duration, "Time", 36000, false), (rest, "Rest", 3600, true)] {
+            guard let values = amounts(text), values.allSatisfy({ $0 <= limit }),
+                  values.count <= 1 || (range && values.count == 2 && values[0] < values[1]) else {
+                return "\(label) must be a whole number from 1 to \(limit)" + (range ? " or a range like 8–12." : ".")
+            }
+        }
+        return nil
+    }
+
+    var record: [String: Any] {
+        var row: [String: Any] = ["name": name, "note": note]
+        row["sets"] = amounts(sets)?.first
+        row["durationSeconds"] = amounts(duration)?.first
+        for (text, key, upper) in [(reps, "reps", "repsMax"), (rest, "restSeconds", "restMaxSeconds")] {
+            guard let values = amounts(text), let first = values.first else { continue }
+            row[key] = first
+            if values.count == 2 { row[upper] = values[1] }
+        }
+        return row
+    }
+}
+
 struct EditSaveSheet: View {
     let save: Save
     @Environment(LibraryModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    @State private var title = ""
-    @State private var note = ""
+    @State private var original: SaveDraft
+    @State private var draft: SaveDraft
     @State private var failed = false
+    @State private var saving = false
+
+    init(save: Save) {
+        self.save = save
+        let initial = SaveDraft(save)
+        _original = State(initialValue: initial)
+        _draft = State(initialValue: initial)
+    }
+
+    private var structured: Bool { save.kind == "recipe" || save.kind == "workout" }
+    private var valid: Bool {
+        !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        (draft.title == original.title || draft.title.utf16.count <= 200) &&
+        (draft.note == original.note || draft.note.utf16.count <= 1000) &&
+        (draft.ingredients == original.ingredients || lineError(draft.ingredients, 80, 200) == nil) &&
+        (draft.steps == original.steps || lineError(draft.steps, 60, 600) == nil) &&
+        (draft.exercises == original.exercises || (draft.exercises.count <= 40 && draft.exercises.allSatisfy { $0.error == nil }))
+    }
+
+    private func lineError(_ text: String, _ count: Int, _ length: Int) -> String? {
+        let lines = SaveDraft.lines(text)
+        if lines.count > count { return "Use up to \(count) lines." }
+        if let index = lines.firstIndex(where: { $0.utf16.count > length }) {
+            return "Shorten line \(index + 1) to \(length) characters."
+        }
+        return nil
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("Title") { TextField("Title", text: $title, axis: .vertical) }
-                Section("Note") { TextField("A note for yourself", text: $note, axis: .vertical).lineLimit(3...8) }
-            }
-            .navigationTitle("Edit").navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        Task {
-                            do { try await model.library?.update(save.id, ["title": title, "note": note]) } catch {
-                                Haptic.refused()
-                                failed = true
-                                return
-                            }
-                            model.refresh()
-                            Haptic.settled()
-                            dismiss()
-                        }
+                Section("Title") {
+                    TextField("Title", text: $draft.title, axis: .vertical)
+                    if draft.title.utf16.count > 200 { Text("Shorten the title to 200 characters.").foregroundStyle(.red) }
+                }
+                if save.kind == "recipe" {
+                    Section("Ingredients") {
+                        TextField("One ingredient per line", text: $draft.ingredients, axis: .vertical)
+                            .lineLimit(3...10).accessibilityIdentifier("edit.ingredients")
+                        if let message = lineError(draft.ingredients, 80, 200) { Text(message).foregroundStyle(.red) }
                     }
-                    .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Section("Steps") {
+                        TextField("One step per line", text: $draft.steps, axis: .vertical)
+                            .lineLimit(3...12).accessibilityIdentifier("edit.steps")
+                        if let message = lineError(draft.steps, 60, 600) { Text(message).foregroundStyle(.red) }
+                    }
+                } else if save.kind == "workout" {
+                    workout
+                }
+                Section("Note") {
+                    TextField("A note for yourself", text: $draft.note, axis: .vertical).lineLimit(3...8)
+                    if draft.note.utf16.count > 1000 { Text("Shorten the note to 1,000 characters.").foregroundStyle(.red) }
                 }
             }
-            .onAppear { title = save.title; note = save.note ?? "" }
+            .scrollDismissesKeyboard(.interactively)
+            .disabled(saving)
+            .navigationTitle(structured ? (save.kind == "recipe" ? "Edit recipe" : "Edit workout") : "Edit")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { commit() }.disabled(!valid || saving).accessibilityIdentifier("edit.save")
+                }
+            }
             .alert("Couldn't save. Try again.", isPresented: $failed) {}
         }
-        .presentationDetents([.medium, .large])
-        // What you typed isn't lost to a stray swipe down: Cancel or Save closes it.
-        .interactiveDismissDisabled(title != save.title || note != (save.note ?? ""))
+        .presentationDetents(structured ? [.large] : [.medium, .large])
+        .interactiveDismissDisabled(saving || draft != original)
+    }
+
+    @ViewBuilder private var workout: some View {
+        ForEach($draft.exercises) { $row in
+            Section("Exercise") {
+                TextField("Exercise name", text: $row.name).accessibilityIdentifier("edit.exercise")
+                LabeledContent("Sets") { TextField("Optional", text: $row.sets).keyboardType(.numberPad) }
+                LabeledContent("Reps") { TextField("8 or 8–12", text: $row.reps).keyboardType(.numbersAndPunctuation) }
+                LabeledContent("Time (sec)") { TextField("Optional", text: $row.duration).keyboardType(.numberPad) }
+                LabeledContent("Rest (sec)") { TextField("30 or 30–60", text: $row.rest).keyboardType(.numbersAndPunctuation) }
+                TextField("Exercise note", text: $row.note)
+                if let message = row.error { Text(message).foregroundStyle(.red) }
+                Button("Remove exercise", role: .destructive) {
+                    let id = row.id
+                    draft.exercises.removeAll { $0.id == id }
+                }
+            }
+        }
+        Button("Add exercise", systemImage: "plus") { draft.exercises.append(ExerciseDraft(.null)) }
+            .disabled(draft.exercises.count >= 40)
+    }
+
+    private func commit() {
+        guard !saving, valid else { return }
+        guard draft != original else { dismiss(); return }
+        guard let library = model.library else { failed = true; return }
+        saving = true
+        Task {
+            do {
+                try await library.editSave(save.id, patch: draft.patch(from: original))
+                await model.reload()
+                Haptic.settled()
+                dismiss()
+            } catch {
+                saving = false
+                Haptic.refused()
+                failed = true
+            }
+        }
     }
 }
 
@@ -945,5 +1177,50 @@ struct RecipeLinkSheet: View {
                 problem = error.localizedDescription
             }
         }
+    }
+}
+
+// Shared by the detail dock and the quick actions on Library cards.
+extension Save {
+    private static func webURL(_ raw: String?) -> URL? {
+        guard let raw, let url = URL(string: raw), ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
+              url.user == nil, url.password == nil, !(url.host() ?? "").isEmpty else { return nil }
+        return url
+    }
+
+    var sourceLink: URL? { Self.webURL(url) }
+    func webLink(_ key: String) -> URL? { Self.webURL(details?[key]?.string) }
+
+    var callURL: URL? {
+        guard let phone = details?["phone"]?.string?.trimmingCharacters(in: .whitespaces),
+              phone.allSatisfy({ "0123456789 +().-".contains($0) }) else { return nil }
+        let number = phone.filter { !" ().-".contains($0) }
+        guard number.range(of: #"^\+?[0-9]{7,15}$"#, options: .regularExpression) != nil else { return nil }
+        return URL(string: "tel:" + number)
+    }
+
+    var placePin: CLLocationCoordinate2D? {
+        guard let lat = details?["lat"]?.number, let lng = details?["lng"]?.number,
+              (-90...90).contains(lat), (-180...180).contains(lng) else { return nil }
+        return CLLocationCoordinate2D(latitude: lat, longitude: lng)
+    }
+
+    var placeAddress: String {
+        let region = [details?["region"]?.string, details?["postalCode"]?.string]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+        return [details?["address"]?.string, details?["locality"]?.string, region, details?["country"]?.string]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+
+    var placeAction: (title: String, symbol: String, url: URL)? {
+        guard kind == "place", var components = URLComponents(string: "https://maps.apple.com/") else { return nil }
+        // Only route to a pin or street address. A name and area are a search, possibly with several branches.
+        let destination = placePin.map { "\($0.latitude),\($0.longitude)" } ??
+            ((details?["address"]?.string ?? "").isEmpty ? "" : placeAddress)
+        let search = destination.isEmpty
+        let query = search ? [title, placeAddress].filter { !$0.isEmpty }.joined(separator: ", ") : destination
+        components.queryItems = [URLQueryItem(name: search ? "q" : "daddr", value: query)]
+        guard !query.isEmpty, let url = components.url else { return nil }
+        return search ? ("Find in Maps", "map", url) : ("Directions", "arrow.triangle.turn.up.right.diamond.fill", url)
     }
 }

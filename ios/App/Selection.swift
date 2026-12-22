@@ -192,6 +192,16 @@ struct SaveMenu: View {
     @Environment(LibraryModel.self) private var model
 
     var body: some View {
+        if let action = save.placeAction {
+            Link(destination: action.url) { Label(action.title, systemImage: action.symbol) }
+        }
+        if save.kind == "product" {
+            if let shop = save.webLink("shopUrl") {
+                Link(destination: shop) { Label("Visit shop", systemImage: "bag") }
+            } else if let source = save.sourceLink {
+                Link(destination: source) { Label("Open source", systemImage: "safari") }
+            }
+        }
         let verb = KindStyle(save.kind).doneVerb
         Button(save.status == "done" ? "Mark not \(verb.lowercased())" : "Mark \(verb.lowercased())", systemImage: save.status == "done" ? "arrow.uturn.backward" : "checkmark.seal") {
             Task { await model.setDone(save, save.status != "done") }

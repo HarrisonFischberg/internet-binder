@@ -122,3 +122,57 @@ test('an @mention in a message is not who posted it', () => {
   const f = screenshotFacts(shot([['Budget review', 0.1, 0.03], ['@sam can you review the budget?', 0.3]]));
   assert.equal(f.instagram, undefined);
 });
+
+test('an attached screenshot recovers structured fields without copying unrelated text or changing the link', async () => {
+  const store = createStore(memoryBackend(), memoryRecordBackend());
+  await store.init();
+  const url = 'https://www.instagram.com/p/shortClip/';
+  const { item } = await saveCapture(store, { url, isInstagram: true, sparse: true, title: 'Dinner', description: 'Try this!', attachedOCR: IG_RECIPE });
+  const saved = await store.getItem(item.id);
+  assert.equal(saved.url, url);
+  assert.equal(saved.title, 'Dinner');
+  assert.equal(saved.description, 'Try this!');
+  assert.equal(saved.kind, 'recipe');
+  assert.ok(saved.details.ingredients.length >= 4);
+  assert.equal(saved.details.source, 'screenshot');
+  assert.ok(saved.details.screenshotFields.includes('ingredients'));
+  assert.equal(saved.attachedOCR, undefined);
+  assert.equal(saved.instagram, null);
+});
+
+test('supplementary OCR fills a bare workout and price without replacing a published price', async () => {
+  const store = createStore(memoryBackend(), memoryRecordBackend());
+  await store.init();
+  const save = async (path, attachedOCR, extra = {}) => (await saveCapture(store, {
+    url: 'https://stride.example/' + path, sparse: true, attachedOCR, ...extra,
+  })).item;
+  const workout = await save('routine', { lines: ['Leg workout', 'Squats 3x10', 'Lunges 3x12', 'Calf raises 3x15'] });
+  assert.equal(workout.kind, 'workout');
+  assert.equal(workout.details.exercises.length, 3);
+  const shoes = await save('shoes', SHOP_PAGE);
+  assert.equal(shoes.price, 139.99);
+  assert.deepEqual(shoes.details.screenshotFields, ['price']);
+  const sale = await save('sale', SHOP_PAGE, { price: 69, currency: 'USD' });
+  assert.equal(sale.price, 69);
+  assert.equal(sale.details?.screenshotFields, undefined);
+  const noise = await save('blank', { lines: ['9:41', 'Home'] });
+  assert.equal(noise.kind, 'link');
+});
+
+test('an attached screenshot can complete a recipe but never replaces page ingredients', async () => {
+  const store = createStore(memoryBackend(), memoryRecordBackend());
+  await store.init();
+  const { item } = await saveCapture(store, {
+    url: 'https://kitchen.example/pasta', recipe: { recipeIngredient: ['100 g pasta', '2 tbsp oil'] },
+    attachedOCR: { lines: ['Pasta', 'Ingredients:', '250 g pasta', '2 tbsp oil', '1 tsp salt', 'Steps:', '1. Boil the pasta.', '2. Mix with oil.'] },
+  });
+  assert.deepEqual(item.details.ingredients, ['100 g pasta', '2 tbsp oil']);
+  assert.equal(item.details.steps.length, 2);
+  assert.deepEqual(item.details.screenshotFields, ['steps']);
+  assert.equal(item.details.source, 'page');
+});
+
+test('same-size workout rows do not become part of the screenshot title', () => {
+  const image = shot([['Leg workout', 0.18, 0.04], ['Squats 3x10', 0.26, 0.04], ['Lunges 3×12', 0.34, 0.04]]);
+  assert.equal(screenshotFacts(image).title, 'Leg workout');
+});

@@ -1,6 +1,7 @@
 // Runs keepsake/src/extract/extract.js on live pages in a throwaway headless browser and prints
 // what Keepsake would save (kind, title, price, recipe or workout summary). Reads pages like a visitor would.
 //   node replica/tools/cdp_extract.mjs <url> [<url>…] [--browser path]
+import { connect } from './cdp.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,13 +21,6 @@ const EXTRACT = readFileSync(new URL('../../keepsake/src/extract/extract.js', im
 const proc = spawn(BROWSER, [`--user-data-dir=${profile}`, `--remote-debugging-port=${PORT}`, '--no-first-run', '--headless=new', 'about:blank'], { stdio: 'ignore' });
 
 async function json(path, opts) { for (let i = 0; i < 60; i++) { try { return await (await fetch(`http://127.0.0.1:${PORT}${path}`, opts)).json(); } catch { await sleep(500); } } throw new Error('no devtools'); }
-function connect(u) {
-  const ws = new WebSocket(u); let id = 0; const pend = new Map();
-  ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id && pend.has(m.id)) { const p = pend.get(m.id); pend.delete(m.id); m.error ? p.reject(new Error(m.error.message)) : p.resolve(m.result); } };
-  const ready = new Promise((r) => { ws.onopen = r; });
-  const send = async (method, params = {}) => { await ready; return new Promise((res, rej) => { const i = ++id; pend.set(i, { resolve: res, reject: rej }); ws.send(JSON.stringify({ id: i, method, params })); }); };
-  return { send, close: () => ws.close() };
-}
 try {
   for (const url of urls) {
     const t = await json(`/json/new?${encodeURIComponent(url)}`, { method: 'PUT' });

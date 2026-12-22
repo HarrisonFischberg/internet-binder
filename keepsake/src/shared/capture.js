@@ -8,9 +8,10 @@ import { classify, learnFromCorrection, learnedKindOf, isSocialHost, AUTO_FILE_C
 import { parsePrice, sanitizeText, sanitizeUrl, nowIso, prettyRetailer, hostnameOf } from './util.js';
 import { parsePostBundle } from '../instagram/post.js';
 import { isXPost, parseXPost, xPostRecord, xPostUrl } from './xPost.js';
-import { parseLink, mergeLinkRead } from './linkReader.js';
+import { parseLink, mergeLinkRead, productSpecs, stockStatus } from './linkReader.js';
 import { screenshotFacts } from './screenshot.js';
-import { isKind, kindInfo, hasOwnView, detailsForKind, sanitizeDetails, placeFromText, genericTitle, kindFromSchemaTypes, recipeFromSchema, recipeFromText, workoutFromText, looksLikeWorkout, isWorkoutPost, isRecipePost, recipeOrWorkout, placeFromSchema, placeFromMapsUrl, placeFromProfile, placeFromHome, videoPlatform, videoFromCapture, articleFromCapture, isYouTube, titleSite, mediaFromSchema, bookFromSchema } from './kinds.js';
+import { isKind, kindInfo, hasOwnView, detailsForKind, sanitizeDetails, placeFromText, addressFromLine, genericTitle, kindFromSchemaTypes, recipeFromSchema, recipeFromText, workoutFromText, looksLikeWorkout, isWorkoutPost, isRecipePost, recipeOrWorkout, placeFromSchema, placeFromMapsUrl, placeFromProfile, placeFromHome, videoPlatform, videoFromCapture, articleFromCapture, isYouTube, titleSite, mediaFromSchema, bookFromSchema } from './kinds.js';
+import { stateCode } from './places.js';
 import { guessTopics, hasTopic } from './topics.js';
 import { aiAvailable, usableKey } from '../ai/provider.js';
 
@@ -82,6 +83,11 @@ export function normalizeProduct(raw) {
   // A link shared from another app (TikTok, YouTube, Reddit, Bluesky, Pinterest, Threads, Facebook, or any
   // page): what the site publishes about it (src/shared/linkReader.js). A post keeps the same post record.
   if (p.linkBundle && !p.isInstagram && !p.isXPost) Object.assign(p, mergeLinkRead(p, parseLink(p.linkBundle, p.linkUrl || p.canonicalUrl || p.url)));
+  if (p.specFields) {
+    const specs = productSpecs(p.specFields);
+    if (specs.length) p.specs = specs;
+    delete p.specFields;
+  }
   delete p.linkBundle;
   delete p.linkUrl;
   // A screenshot: what its text, read on the device, says it is (src/shared/screenshot.js).
@@ -154,11 +160,63 @@ export function workoutOf(product) {
   return Array.isArray(product.workoutLines) && product.workoutLines.length ? workoutFromText(product.workoutLines.slice(0, 150).join('\n'), { source: 'page' }) : null;
 }
 
+// Only individual trail pages, never searches, lists or reviews. A slug can still
+// supply the trail and state when a share arrives offline with just the URL.
+function trailPage(product) {
+  let u;
+  try { u = new URL(product.url); } catch { return null; }
+  if (!/^(?:www\.)?alltrails\.com$/i.test(u.hostname)) return null;
+  const m = u.pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?trail\/([^/]+)\/([^/]+)\/([^/]+)\/?$/i);
+  if (!m) return null;
+  const slug = (part) => part.replace(/-/g, ' ').replace(/\b[a-z]/g, (c) => c.toUpperCase());
+  const country = /^(?:us|united-states)$/.test(m[1]) ? 'United States' : slug(m[1]);
+  const region = slug(m[2]);
+  const title = String(product.title || '').split(/\s+[|–—-]\s+|,\s+/)[0].trim();
+  const name = !title || /^(?:https?:|(?:www\.)?alltrails\b)/i.test(title) ? slug(m[3]) : title;
+  return { name: sanitizeText(name, 120), country, region, category: 'Hiking trail', source: 'page' };
+}
+
+const shortMapLink = (url) => /^https?:\/\/(?:maps\.app\.goo\.gl\/|goo\.gl\/maps\/|maps\.apple\.com\/(?:place\?|p\/))[^/?#]/i.test(url || '');
+
+function mapPage(product) {
+  const link = placeFromMapsUrl(product.url);
+  if (!link && !shortMapLink(product.url)) return null;
+  const details = link || { source: 'maps-link' };
+  // Public Google Maps cards commonly say "Name · street, city, state ZIP".
+  const [title, where] = String(product.title || '').replace(/\s+[-–|]\s+(?:Google|Apple) Maps$/i, '').split(/\s+·\s+/);
+  const parsed = addressFromLine(where);
+  if (!details.address && parsed?.address && parsed.region && stateCode(parsed.region)) Object.assign(details, parsed);
+  if (!details.name && title && !genericTitle(title) && !/^(?:https?:|maps\b|apple maps\b|maps\.app\.)/i.test(title)) details.name = sanitizeText(title, 120);
+  const category = String(product.description || '').match(/^[★☆\d.\s()]+\s*·\s*([\p{L} &-]{3,40})$/u);
+  if (category) details.category = category[1].trim();
+  return details;
+}
+
 // The place's address, pin, hours… from the page's structured data, or from a maps link.
 export function placeOf(product) {
   const fromPage = placeFromSchema(product.place);
-  const fromLink = placeFromMapsUrl(product.url);
-  if (fromPage) return fromPage;
+  const trail = trailPage(product);
+  const fromLink = mapPage(product);
+  if (fromPage) {
+    // A map card can publish the street while the URL holds the actual venue pin.
+    if (fromLink) {
+      if (Number.isFinite(fromLink.lat) && Number.isFinite(fromLink.lng)) {
+        fromPage.lat = fromLink.lat;
+        fromPage.lng = fromLink.lng;
+      }
+      fromPage.name = fromLink.name;
+      fromPage.category ||= fromLink.category;
+    }
+    if (typeof product.place.name === 'string' && product.place.name.trim()) fromPage.name = sanitizeText(product.place.name, 120);
+    if (trail) {
+      fromPage.country ||= trail.country;
+      fromPage.region ||= trail.region;
+      fromPage.category = trail.category;
+      fromPage.name ||= trail.name;
+    }
+    return fromPage;
+  }
+  if (trail) return trail;
   if (fromLink) return fromLink;
   // A business's Instagram profile or Facebook page: what its bio and intro say.
   const fromProfile = placeFromProfile(product.profile);
@@ -178,7 +236,7 @@ export function placeOf(product) {
   const fromHome = placeFromHome(product.home);
   if (fromHome) return fromHome;
   // A post or page that names the place in its caption or location tag.
-  const { details, title } = detailsForKind('place', { title: product.title, description: product.description, url: product.url, instagram: { caption: product.instagram?.caption || product.description, location: product.igLocation?.name || product.instagram?.location || '', place: product.instagram?.place } });
+  const { details, title } = detailsForKind('place', { type: product.isInstagram || product.isPost || product.isXPost || product.isScreenshot ? 'instagram' : '', userFields: product.userFields, title: product.title, description: product.description, url: product.url, instagram: { caption: product.instagram?.caption || product.description, location: product.igLocation?.name || product.instagram?.location || '', place: product.instagram?.place } });
   return title ? { ...details, name: title } : details;
 }
 
@@ -194,12 +252,13 @@ export function kindOfCapture(product) {
   // A title's page on a film or book site (Letterboxd, IMDb, Goodreads…): a film/show or a book.
   const site = titleSite(product.url);
   if (site) return site.kind;
-  if (placeFromMapsUrl(product.url)) return 'place';
+  if (placeFromMapsUrl(product.url) || shortMapLink(product.url) || trailPage(product)) return 'place';
   const fromTypes = kindFromSchemaTypes(product.schemaTypes);
   // A video or article that lists exercises is a workout; other structured kinds are what they say.
   if ((fromTypes === 'video' || fromTypes === 'article') && workoutOf(product)) return 'workout';
   if (fromTypes && fromTypes !== 'product') return fromTypes;
   if (product.recipe) return 'recipe';
+  if (!fromTypes && product.place?.name && placeFromSchema(product.place)) return 'place';
   // An Instagram post or a post on X: a recipe or workout in the caption, a place when it's tagged with
   // a location or names one with 📍; otherwise a link.
   // A screenshot's text is read the same way: it is most often a post, or a page's words with no data.
@@ -274,7 +333,10 @@ export function captureFacts(product) {
   }
   // A maps link's page title is the app's ("Google Maps"); the place's name is in the link.
   if (kind === 'place' && details.name) {
-    if (!product.title || /\bmaps\b/i.test(product.title) || genericTitle(product.title) || /^(?:home|welcome)\b|\|\s*home$/i.test(product.title) || product.pagePlace || product.profile || product.home) product.title = details.name;
+    const fromShare = product.isInstagram || product.isPost || product.isXPost || product.isScreenshot;
+    const weak = genericTitle(product.title) || product.title === product.url || /^(?:home|welcome)\b|\|\s*home$/i.test(product.title);
+    const identified = product.place?.name || details.source === 'maps-link' || details.category === 'Hiking trail' || product.pagePlace || product.profile || product.home;
+    if (!(product.userFields || []).includes('title') && (fromShare || weak || identified)) product.title = details.name;
     delete details.name;
   }
   // A video's site by its own name ("YouTube", not "Youtube" from the address).
@@ -337,14 +399,42 @@ export function pageProductDetails(product) {
   return sanitizeDetails('product', {
     brand: product.brand || '',
     model: product.sku || '',
+    specs: product.specs,
     category: product.schemaCategory || product.productType || (crumbs.length > 1 ? crumbs[crumbs.length - 2] : ''),
     shopUrl: url,
     shopName: product.retailer || product.siteName || prettyRetailer(hostnameOf(url)),
     shopTitle: product.title || '',
     shopDescription: product.description || '',
-    availability: /out/i.test(String(product.availability || '')) ? 'out_of_stock' : /in.?stock/i.test(String(product.availability || '')) ? 'in_stock' : '',
+    availability: stockStatus(product.availability),
     source: 'page',
   });
+}
+
+// A picture attached to a URL is supplementary evidence. Keep the URL, page identity,
+// caption and populated fields. Never add the raw OCR or a second image to the linked save.
+function supplementFromScreenshot(product, base, ocr) {
+  if (!ocr || !product.url) return base;
+  const shot = normalizeProduct({ ocr, sparse: true });
+  const { kind, details } = captureFacts(shot);
+  if (kind !== base.kind && (base.kind !== 'link' || product.instagram?.products?.length)) return base;
+  const fields = [];
+  const merged = { ...base.details };
+  if (kind === 'product' && shot.price > 0 && product.price == null && !product.priceText) {
+    if (product.currency && product.currency !== shot.currency) return base;
+    product.price = shot.price;
+    product.currency = shot.currency;
+    fields.push('price');
+  } else if (kind === 'recipe' || kind === 'workout') {
+    for (const key of kind === 'recipe' ? ['ingredients', 'steps'] : ['exercises']) {
+      if (!merged[key]?.length && details[key]?.length) {
+        merged[key] = details[key];
+        fields.push(key);
+      }
+    }
+  }
+  if (!fields.length) return base;
+  if (!product.title || genericTitle(product.title) || product.title === product.url) product.title = shot.title;
+  return { kind, details: { ...merged, source: merged.source || 'screenshot', screenshotFields: fields } };
 }
 
 // instant: saved with no preview (on-page button, right-click). Then a local pick below
@@ -364,7 +454,10 @@ export async function saveCapture(store, rawProduct, { collectionId = null, forc
     }
   }
   const [collections, prefs, settings] = await Promise.all([store.getCollections(), store.getPrefs(), store.getSettings()]);
-  let { kind, details } = captureFacts(product);
+  const attached = product.attachedOCR;
+  delete product.attachedOCR;
+  let { kind, details } = supplementFromScreenshot(product, captureFacts(product), attached);
+  if (product.isScreenshot && details.source === 'caption') details.source = 'screenshot';
   // A post the rules found nothing in: the kind you give posts like it (a mobility tip → Workouts).
   const taught = kind === 'link' && !collectionId ? learnedKindOf(product, prefs) : null;
   if (taught) ({ kind, details } = captureFacts({ ...product, kind: taught.kind }));
@@ -407,7 +500,13 @@ export async function saveCapture(store, rawProduct, { collectionId = null, forc
 
   // What the page itself published is enough: saved complete, with no AI reading to wait for or pay for.
   const fromPage = !deferAi && pageSaysEnough(product, kind, details, classification);
-  if (fromPage && kind === 'product') details = pageProductDetails(product);
+  // Filing confidence controls follow-up work, never retention of facts from the merchant.
+  // A social offer already has its own separate shop link.
+  if (kind === 'product' && !details.shopUrl && !product.isPost && !product.isInstagram && !product.isXPost
+      && (product.structuredProduct || kindFromSchemaTypes(product.schemaTypes) === 'product'
+        || product.sku || product.specs?.length || product.brand || product.availability)) {
+    details = { ...pageProductDetails(product), ...(details.screenshotFields ? { screenshotFields: details.screenshotFields } : {}) };
+  }
 
   let targetId = collectionId;
   if (typeof targetId === 'string' && targetId.startsWith('new:')) {

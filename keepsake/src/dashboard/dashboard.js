@@ -416,12 +416,6 @@ function setCount(id, n) {
   if (node) node.textContent = n ? String(n) : '';
 }
 
-function liveCounts() {
-  const counts = new Map();
-  for (const i of state.items) if (isActive(i)) counts.set(i.collectionId, (counts.get(i.collectionId) || 0) + 1);
-  return counts;
-}
-
 // Per collection: live item count, when something was last saved into it, and up to
 // four images for a cover collage. state.items is newest first, so the first item
 // seen for a collection is its latest.

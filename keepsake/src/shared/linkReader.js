@@ -16,7 +16,7 @@
 // capture: a post keeps the same record an Instagram post has (item.instagram, with postType saying where
 // it came from), so search, sorting, places and the AI read every post alike.
 
-import { sanitizeText, sanitizeMultiline, sanitizeUrl, decodeEntities } from './util.js';
+import { sanitizeText, sanitizeMultiline, sanitizeUrl, decodeEntities, parsePrice } from './util.js';
 import { xTitle, isXPost } from './xPost.js';
 
 // What the requests say they are (some sites only serve their full page to a browser).
@@ -261,17 +261,18 @@ function ldNodes(src) {
     if (n['@graph']) walk(n['@graph'], depth + 1);
     if (n.mainEntity && typeof n.mainEntity === 'object') walk(n.mainEntity, depth + 1);
   };
-  for (const m of String(src || '').matchAll(/<script[^>]*type=["']?application\/ld\+json["']?[^>]*>([\s\S]*?)<\/script>/gi)) {
+  for (const m of String(src || '').matchAll(/<script[^>]*\stype\s*=\s*["']?application\/ld\+json["']?[^>]*>([\s\S]*?)<\/script>/gi)) {
     try { walk(JSON.parse(m[1].trim())); } catch { /* not JSON */ }
   }
   return nodes;
 }
 
-const typesOf = (n) => [].concat(n?.['@type'] || []).map((t) => String(t));
+const typesOf = (n) => [].concat(n?.['@type'] || []).map((t) => String(t).replace(/^https?:\/\/schema\.org\//i, ''));
 const textOf = (v) => decodeEntities(String(v ?? '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ' ')).replace(/[ \t]+/g, ' ').replace(/ *\n */g, '\n').trim();
 const nameOf = (v) => (Array.isArray(v) ? nameOf(v[0]) : v && typeof v === 'object' ? textOf(v.name || '') : textOf(v || ''));
 const absUrl = (v, base) => {
   const raw = Array.isArray(v) ? v[0] : v && typeof v === 'object' ? v.url || v.contentUrl || '' : v;
+  if (typeof raw !== 'string' || !raw.trim()) return '';
   try { const u = new URL(decodeEntities(String(raw || '').trim()), base || undefined); return /^https?:$/.test(u.protocol) ? sanitizeUrl(u.href) : ''; } catch { return ''; }
 };
 
@@ -283,76 +284,148 @@ export const junkText = (t) => JUNK_TEXT.test(String(t || '').trim());
 export const junkTitle = (t) => !String(t || '').trim() || JUNK_TITLE.test(String(t).trim());
 const BOT_WALL = /<title>\s*(?:just a moment|attention required|access denied|are you a robot|security check|blocked|too many requests)|cf-browser-verification|challenge-platform|captcha-delivery|px-captcha|You've been blocked by network security/i;
 
+// Capture explicit properties only. Keep choices bounded when a shop lists many options.
+export function productSpecs(product) {
+  const specs = [];
+  const format = (v, unit) => {
+    const text = nameOf(v?.value ?? v);
+    const suffix = v?.unitText || v?.unitCode || unit;
+    return text && suffix ? text + ' ' + nameOf(suffix) : text;
+  };
+  const add = (label, value, unit) => {
+    const key = sanitizeText(nameOf(label), 40);
+    const values = [].concat(value ?? []).slice(0, 5).map((v) => format(v, unit)).filter(Boolean);
+    const detail = sanitizeText(values.join(', '), 140);
+    if (key && detail && specs.length < 12 && !specs.some((s) => s.label.toLowerCase() === key.toLowerCase())) specs.push({ label: key, value: detail });
+  };
+  add('Colour', product?.color);
+  add('Dimensions', [product?.width, product?.height, product?.depth].map((v) => format(v)).filter(Boolean).join(' × '));
+  for (const key of ['material', 'size', 'pattern', 'model', 'weight']) {
+    add(key[0].toUpperCase() + key.slice(1), product?.[key]);
+  }
+  for (const prop of [].concat(product?.additionalProperty || []).slice(0, 24)) add(prop?.name, prop?.value, prop?.unitText);
+  return specs;
+}
+
+export function stockStatus(value) {
+  const status = String(value || '').split('/').pop().toLowerCase().replace(/[\s_-]/g, '');
+  if (/^(?:outofstock|soldout|discontinued|unavailable)$/.test(status)) return 'out_of_stock';
+  return /^(?:instock|limitedavailability)$/.test(status) ? 'in_stock' : '';
+}
+
+function offerPrice(offer) {
+  const spec = [].concat(offer?.priceSpecification || [])[0];
+  const value = offer?.price ?? offer?.lowPrice ?? spec?.price;
+  if (typeof value !== 'string' && typeof value !== 'number') return null;
+  const currency = String(offer.priceCurrency || spec?.priceCurrency || '').toUpperCase();
+  const price = parsePrice(value, currency);
+  return price?.amount > 0 ? { price: price.amount, currency: currency || price.currency } : null;
+}
+
+function businessTags(meta) {
+  const address = {};
+  for (const [key, field] of Object.entries({ 'street_address': 'streetAddress', locality: 'addressLocality', region: 'addressRegion', postal_code: 'postalCode', country_name: 'addressCountry' })) {
+    const value = meta['business:contact_data:' + key];
+    if (value) address[field] = value;
+  }
+  const latitude = meta['place:location:latitude'] || meta['og:latitude'];
+  const longitude = meta['place:location:longitude'] || meta['og:longitude'];
+  if (!address.streetAddress && !(latitude && longitude && /^(?:place|business\.business|restaurant\.restaurant)$/i.test(meta['og:type']))) return null;
+  return { '@type': 'LocalBusiness', name: meta['og:title'], address, geo: { latitude, longitude }, telephone: meta['business:contact_data:phone_number'], url: meta['business:contact_data:website'] };
+}
+
 // A web page's own description of itself: title, description, picture, site, type, date, author, and the
 // schema.org data capture.js reads (types, a recipe, a place, a product's price). Plain string parsing.
 export function pageFacts(html, url = '') {
   const src = String(html || '').slice(0, 3_000_000);
   const meta = metaTags(src);
   const nodes = ldNodes(src);
+  // Follow local graph references only for the fields we read. Do not recursively expand cycles.
+  const byId = new Map(nodes.filter((n) => n['@id'] && n['@type']).map((n) => [n['@id'], n]));
+  const ref = (v) => byId.get(v?.['@id']) || v;
+  const first = (v) => ref(Array.isArray(v) ? v[0] : v);
+  const main = first(nodes.find((n) => n.mainEntity && !Array.isArray(n.mainEntity))?.mainEntity);
+  if (main && nodes.includes(main)) nodes.unshift(...nodes.splice(nodes.indexOf(main), 1));
   const of = (re) => nodes.find((n) => typesOf(n).some((t) => re.test(t)));
   const recipe = of(/^recipe$/i);
   const isProduct = (n) => typesOf(n).some((t) => /^(?:product|productgroup|individualproduct|productmodel)$/i.test(t));
   // The product the page is about: the one with an offer (a price), when it lists more than one.
-  const product = nodes.find((n) => isProduct(n) && n.offers) || nodes.find(isProduct);
+  const group = isProduct(main) ? main : nodes.find((n) => isProduct(n) && n.offers) || nodes.find(isProduct);
+  // Tracking parameters added by share sheets don't change the selected branch or size.
+  const identity = (value) => {
+    const u = parse(value);
+    if (!u) return '';
+    for (const key of [...u.searchParams.keys()]) if (/^(utm_|fbclid$|gclid$)/i.test(key)) u.searchParams.delete(key);
+    u.searchParams.sort();
+    return u.origin + u.pathname.replace(/\/+$/, '') + u.search;
+  };
+  const current = identity(url);
+  const matchesUrl = (n) => current && n?.url && identity(absUrl(n.url, url)) === current;
+  const variant = [].concat(group?.hasVariant || []).slice(0, 100).map(ref).find(matchesUrl);
+  const product = variant ? { ...group, ...variant } : group;
   const screen = of(/^(?:movie|tvseries)$/i);
   const book = of(/^book$/i);
   const crumbs = of(/^breadcrumblist$/i);
   const video = of(/^(?:videoobject)$/i);
   const article = of(/article$|^blogposting$|^socialmediaposting$|^discussionforumposting$/i);
-  const place = of(/^(?:restaurant|foodestablishment|cafeorcoffeeshop|bakery|barorpub|localbusiness|touristattraction|museum|park|lodgingbusiness|hotel|store|winery|brewery)$/i);
+  const placeType = /^(?:restaurant|foodestablishment|cafeorcoffeeshop|bakery|barorpub|localbusiness|touristattraction|museum|park|lodgingbusiness|hotel|winery|brewery|icecreamshop|fastfoodrestaurant|campground|sportsactivitylocation|exercisegym|healthclub|trail|hikingtrail|skiresort|touristdestination|beach|mountain|landmarksorhistoricalbuildings|place|[a-z]*store)$/i;
+  const venues = nodes.filter((n) => typesOf(n).some((t) => placeType.test(t)));
+  // A directory listing is not evidence that the first branch is the one being saved.
+  const branches = venues.filter(matchesUrl);
+  const place = venues.find((n) => n === main) || (branches.length === 1 ? branches[0] : venues.length === 1 ? venues[0] : businessTags(meta));
+  const subject = recipe || product || screen || book || article || video || place || of(/^webpage$/i);
   const docTitle = textOf((src.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '');
-  const title = [nameOf(recipe?.name), nameOf(product?.name), !product ? nameOf(screen?.name) : '', !product ? nameOf(book?.name) : '', meta['og:title'], meta['twitter:title'], nameOf(article?.headline), nameOf(video?.name), docTitle].find((t) => t && !junkTitle(t)) || '';
-  const description = [meta['og:description'], meta['twitter:description'], meta.description, textOf(typeof recipe?.description === 'string' ? recipe.description : ''), textOf(typeof video?.description === 'string' ? video.description : '')].find((t) => t && t.length > 3 && !junkText(t)) || '';
+  const title = [nameOf(recipe?.name), nameOf(product?.name), nameOf(screen?.name), nameOf(book?.name), meta['og:title'], meta['twitter:title'], nameOf(article?.headline), nameOf(subject?.name), docTitle].find((t) => t && !junkTitle(t)) || '';
+  const description = [meta['og:description'], meta['twitter:description'], meta.description, textOf(typeof subject?.description === 'string' ? subject.description : '')].find((t) => t && t.length > 3 && !junkText(t)) || '';
   const images = [];
-  for (const v of [meta['og:image'], meta['og:image:url'], meta['og:image:secure_url'], meta['twitter:image'], meta['twitter:image:src'], recipe?.image, product?.image, video?.thumbnailUrl, article?.image]) {
-    const a = absUrl(v, url);
-    if (a && !/logo|favicon|placeholder|\.svg(?:$|\?)/i.test(a) && !images.includes(a)) images.push(a);
+  for (const v of [meta['og:image'], meta['og:image:url'], meta['og:image:secure_url'], meta['twitter:image'], meta['twitter:image:src'], subject?.image, subject?.primaryImageOfPage, video?.thumbnailUrl, meta.image].flatMap((v) => [].concat(v || []).slice(0, 10))) {
+    const a = absUrl(ref(v), url);
+    if (a && a !== url && !/logo|favicon|placeholder|\.svg(?:$|\?)/i.test(a) && !images.includes(a)) images.push(a);
   }
-  let price = null;
-  let currency = '';
-  let availability = '';
-  const stock = (v) => (/outofstock|soldout|discontinued|out of stock/i.test(String(v)) ? 'out_of_stock' : /instock|limitedavailability|preorder|in stock/i.test(String(v)) ? 'in_stock' : '');
-  for (const o of [].concat(product?.offers || []).flatMap((x) => (x?.offers ? [x, ...[].concat(x.offers)] : [x])).slice(0, 10)) {
-    const p = Number(String(o?.price ?? o?.lowPrice ?? '').replace(/[^\d.]/g, ''));
-    if (price === null && p > 0) { price = p; currency = String(o.priceCurrency || '').toUpperCase(); }
-    if (!availability && o?.availability) availability = stock(o.availability);
-  }
-  if (!availability) availability = stock(meta['product:availability'] || meta['og:availability'] || '');
+  const offers = [].concat(product?.offers || []).slice(0, 20).map(ref)
+    .flatMap((o) => [o, ...[].concat(o?.offers || []).slice(0, 10).map(ref)]);
+  const offer = offers.find(matchesUrl) || offers.find(offerPrice) || offers[0];
+  const { price = null, currency = '' } = offerPrice(offer) || offerPrice({
+    price: meta['product:price:amount'] || meta['og:price:amount'] || (product && meta.price),
+    priceCurrency: meta['product:price:currency'] || meta['og:price:currency'] || meta.pricecurrency,
+  }) || {};
+  const availability = stockStatus(offer?.availability || meta['product:availability'] || meta['og:availability'] || meta.availability);
   // Where the shop files it: its own category, and the trail of pages above it ("Home > Running > Shoes").
   const breadcrumbs = [].concat(crumbs?.itemListElement || []).slice(0, 12).map((e) => nameOf(e?.name || e?.item?.name || '')).filter(Boolean).slice(0, 8);
   const pick = (node, keys) => plain(Object.fromEntries(keys.filter((k) => node[k] !== undefined).map((k) => [k, node[k]])));
-  if (price === null && meta['product:price:amount']) {
-    const p = Number(String(meta['product:price:amount']).replace(/[^\d.]/g, ''));
-    if (p > 0) { price = p; currency = String(meta['product:price:currency'] || '').toUpperCase(); }
-  }
   const loginWall = junkText(meta['og:description'] || meta.description || '') || junkTitle(docTitle) && /log ?in|sign ?in/i.test(docTitle) || !meta['og:description'] && !meta.description && /name=["']?(?:username|email|pass)["']?|\/accounts\/login|\/login\/?["'?]/i.test(src);
   return {
     title: sanitizeText(title, 300),
     description: sanitizeMultiline(description, 2000),
     image: images[0] || '',
     images: images.slice(0, 8),
-    siteName: sanitizeText(meta['og:site_name'] || meta['application-name'] || nameOf(article?.publisher), 80),
+    siteName: sanitizeText(meta['og:site_name'] || meta['application-name'] || nameOf(first(article?.publisher)), 80),
     ogType: sanitizeText(meta['og:type'], 40),
+    wordCount: Number(article?.wordCount) || 0,
     canonical: resolvedUrl(src, url),
-    author: sanitizeText(nameOf(article?.author) || nameOf(recipe?.author) || meta.author || (/^https?:/.test(meta['article:author'] || '') ? '' : meta['article:author'] || ''), 80),
+    author: sanitizeText(nameOf(first(article?.author)) || nameOf(first(recipe?.author)) || meta.author || (/^https?:/.test(meta['article:author'] || '') ? '' : meta['article:author'] || ''), 80),
     published: sanitizeText(meta['article:published_time'] || article?.datePublished || video?.uploadDate || recipe?.datePublished || '', 40),
     duration: sanitizeText(video?.duration || meta['video:duration'] || meta['og:video:duration'] || '', 20),
     channel: sanitizeText(nameOf(video?.author) || nameOf(video?.creator), 80),
     keywords: sanitizeText(meta.keywords, 400),
-    schemaTypes: [...new Set(nodes.flatMap(typesOf))].slice(0, 20),
+    schemaTypes: [...new Set(nodes.flatMap(typesOf))].filter((t) => place || !placeType.test(t)).slice(0, 20),
     recipe: recipe ? plain({
       name: recipe.name, recipeIngredient: [].concat(recipe.recipeIngredient || recipe.ingredients || []).slice(0, 80), recipeInstructions: [].concat(recipe.recipeInstructions || []).slice(0, 60),
       recipeYield: recipe.recipeYield, totalTime: recipe.totalTime, prepTime: recipe.prepTime, cookTime: recipe.cookTime, recipeCuisine: recipe.recipeCuisine, recipeCategory: recipe.recipeCategory, author: recipe.author,
     }) : null,
-    place: place && !product ? plain({ '@type': place['@type'], name: place.name, address: place.address, geo: place.geo, telephone: place.telephone, servesCuisine: place.servesCuisine, priceRange: place.priceRange, openingHours: place.openingHours, openingHoursSpecification: [].concat(place.openingHoursSpecification || []).slice(0, 40) }) : null,
+    place: place && !product ? plain({ '@type': typesOf(place).length === 1 ? typesOf(place)[0] : typesOf(place),
+      name: place.name, address: first(place.address), geo: first(place.geo),
+      url: absUrl(place.url, url), hasMenu: absUrl(first(place.hasMenu || place.menu), url),
+      telephone: place.telephone, servesCuisine: place.servesCuisine, priceRange: place.priceRange, openingHours: place.openingHours, openingHoursSpecification: [].concat(place.openingHoursSpecification || []).slice(0, 40).map(ref) }) : null,
     price,
     currency: currency.slice(0, 3),
     // What a shop's page says about the product, for sorting it without asking anyone (capture.js): the
     // same facts Chrome and Safari read from the open page (src/extract/extract.js).
     structuredProduct: !!product,
-    brand: sanitizeText(nameOf(product?.brand || product?.manufacturer) || meta['product:brand'] || meta['og:brand'], 60),
+    brand: sanitizeText(nameOf(first(product?.brand || product?.manufacturer)) || meta['product:brand'] || meta['og:brand'], 60),
     category: sanitizeText(nameOf(product?.category) || meta['product:category'], 80),
-    sku: sanitizeText(product ? textOf(product.sku || product.mpn || '') : '', 60),
+    specs: productSpecs(product),
+    sku: sanitizeText(textOf(product?.sku || product?.mpn || meta['product:retailer_item_id'] || meta.sku || ''), 60),
     availability,
     breadcrumbs: breadcrumbs.map((c) => sanitizeText(c, 60)).filter(Boolean),
     // A film, a series or a book on a page that says so (never on a shop's product page).
@@ -714,8 +787,11 @@ function pageOnly(r, html, url) {
   r.image = r.images[0] || '';
   r.siteName = r.siteName || f.siteName;
   if (f.canonical) {
-    // A canonical link to the same site only (a page never moves itself to another site).
-    try { if (bare(new URL(f.canonical).hostname) === bare(new URL(url).hostname)) r.url = f.canonical; } catch { /* not a URL */ }
+    const from = parse(url), to = parse(f.canonical);
+    // Preserve selected variants, map coordinates and branch IDs when canonical tags strip them.
+    const map = from && (/^maps\.(?:apple\.com|google\.)/.test(from.hostname) || /^google\./.test(bare(from.hostname)) && /^\/maps\b/.test(from.pathname));
+    const specific = from && [...from.searchParams.keys()].some((k) => /^(?:variant|sku|pid|itemid|product_?id|color|size|cid|ll|q|coordinate|place_?id|id)$/i.test(k));
+    if (!map && !specific && from && to && bare(to.hostname) === bare(from.hostname)) r.url = f.canonical;
   }
   r.ok = !f.botWall && !(f.loginWall && !f.title) && !!(f.title || f.description || f.schemaTypes.length);
   r.source = 'page';
@@ -832,11 +908,15 @@ export function mergeLinkRead(product, r) {
     if (!p.schemaCategory && f.category) p.schemaCategory = f.category;
     if (!p.breadcrumbs?.length && f.breadcrumbs?.length) p.breadcrumbs = f.breadcrumbs;
     if (!p.availability && f.availability) p.availability = f.availability;
+    if (!p.specs?.length && f.specs?.length) p.specs = f.specs;
     if (!p.sku && f.sku) p.sku = f.sku;
     if (f.structuredProduct) p.structuredProduct = true;
     if (!p.screen && f.screen) p.screen = f.screen;
     if (!p.book && f.book) p.book = f.book;
-    if (!p.media) p.media = { ogType: f.ogType, duration: f.duration, channel: f.channel, author: f.author, published: f.published, siteName: f.siteName, wordCount: 0 };
+    p.media = { wordCount: 0, ...p.media };
+    for (const key of ['ogType', 'duration', 'channel', 'author', 'published', 'siteName', 'wordCount']) {
+      if (!p.media[key] && f[key]) p.media[key] = f[key];
+    }
   }
   return p;
 }

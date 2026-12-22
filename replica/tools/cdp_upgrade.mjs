@@ -1,6 +1,7 @@
 // Real-browser upgrade check: run Keepsake from <oldDir> in a throwaway profile, give it a library,
 // then swap in <newDir> at the same path (same extension id) and confirm the migration.
 //   node replica/tools/cdp_upgrade.mjs <oldDir> <newDir> [--browser path] [--headed]
+import { connect } from './cdp.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, cpSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
@@ -25,23 +26,13 @@ async function json(port, path) {
   for (let i = 0; i < 60; i++) { try { return await (await fetch(`http://127.0.0.1:${port}${path}`)).json(); } catch { await sleep(500); } }
   throw new Error('DevTools endpoint did not come up');
 }
-function connect(wsUrl) {
-  const ws = new WebSocket(wsUrl);
-  let id = 0;
-  const pending = new Map();
-  ws.onmessage = (ev) => { const m = JSON.parse(ev.data); if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.reject(new Error(m.error.message)) : p.resolve(m.result); } };
-  const ready = new Promise((r) => { ws.onopen = r; });
-  const send = async (method, params = {}) => { await ready; return new Promise((resolve, reject) => { const i = ++id; pending.set(i, { resolve, reject }); ws.send(JSON.stringify({ id: i, method, params })); }); };
-  const evaluate = async (expression) => { const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, timeout: 600000 }); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text); return r.result.value; };
-  return { evaluate, close: () => ws.close() };
-}
 async function openDashboard(port) {
   let id = null;
   for (let i = 0; i < 40 && !id; i++) { const t = (await json(port, '/json/list')).find((x) => x.url.startsWith('chrome-extension://') && x.url.endsWith('/background.js')); if (t) id = new URL(t.url).host; else await sleep(500); }
   if (!id) throw new Error('extension not loaded');
   const target = await (await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(`chrome-extension://${id}/src/dashboard/dashboard.html#all`)}`, { method: 'PUT' })).json();
   await sleep(3000);
-  return { id, page: connect(target.webSocketDebuggerUrl) };
+  return { id, page: connect(target.webSocketDebuggerUrl, 600000) };
 }
 async function stop(proc) { proc.kill('SIGTERM'); await sleep(2500); }
 

@@ -93,23 +93,36 @@
       if (parsed === null) continue;
       collect(parsed, nodes, 0);
     }
-    const types = (n) => (Array.isArray(n['@type']) ? n['@type'] : [n['@type']]).map((t) => String(t || '').toLowerCase());
+    const types = (n) => (Array.isArray(n['@type']) ? n['@type'] : [n['@type']]).map((t) => String(t || '').toLowerCase().replace(/^https?:\/\/schema\.org\//, ''));
+    // Resolve references for specific fields only, without walking back into cyclic graphs.
+    const ids = new Map(nodes.filter((n) => n['@id']).map((n) => [n['@id'], n]));
+    const resolve = (v) => v?.['@id'] && ids.has(v['@id']) ? { ...ids.get(v['@id']), ...v } : v;
+    for (const n of nodes) {
+      for (const key of ['address', 'geo', 'offers', 'brand', 'hasMenu', 'image', 'author', 'openingHoursSpecification']) {
+        if (n[key]) n[key] = Array.isArray(n[key]) ? n[key].map(resolve) : resolve(n[key]);
+      }
+    }
     const products = nodes.filter((n) => types(n).some((t) => t === 'product' || t === 'productgroup' || t === 'individualproduct' || t === 'productmodel'));
     if (products.length) {
       // Prefer the product matching the current URL, otherwise the richest one.
-      const here = location.href.split('#')[0];
-      const scored = products.map((p) => ({ p, s: (p.url && here.startsWith(String(p.url).split('#')[0]) ? 10 : 0) + (p.offers ? 2 : 0) + (p.image ? 1 : 0) + (p.name ? 1 : 0) }));
+      const scored = products.map((p) => ({ p, s: (matchesPage(p.url) ? 10 : 0) + (p.offers ? 2 : 0) + (p.image ? 1 : 0) + (p.name ? 1 : 0) }));
       scored.sort((a, b) => b.s - a.s);
-      out.product = scored[0].p;
+      // Selected variants inherit common properties such as the brand and material.
+      const group = products.find((p) => [].concat(p.hasVariant || []).some((v) => matchesPage(resolve(v)?.url)));
+      const variant = group && [].concat(group.hasVariant).map(resolve).find((v) => matchesPage(v?.url));
+      out.product = variant ? { ...group, ...variant } : scored[0].p;
     }
     // Everything the page says it is (Recipe, Article, Restaurant, VideoObject…), for its kind.
     out.types = [...new Set(nodes.flatMap(types))].filter(Boolean).slice(0, 30);
     out.recipe = nodes.find((n) => types(n).includes('recipe')) || null;
-    // A restaurant, café, museum… with an address or a pin. The richest one wins.
-    const PLACE = /^(?:restaurant|foodestablishment|cafeorcoffeeshop|bakery|barorpub|winery|brewery|fastfoodrestaurant|icecreamshop|localbusiness|touristattraction|touristdestination|museum|park|lodgingbusiness|hotel|landmarksorhistoricalbuildings|place|nightclub|entertainmentbusiness|sportsactivitylocation|healthandbeautybusiness|hairsalon|beautysalon|nailsalon|dayspa|healthclub|exercisegym|store|clothingstore|sportinggoodsstore|bikestore|bookstore|shoestore|shoppingcenter|movietheater|zoo|aquarium|amusementpark|artgallery)$/;
-    const places = nodes.filter((n) => types(n).some((t) => PLACE.test(t)) && (n.address || n.geo));
-    places.sort((a, b) => (b.geo ? 2 : 0) + (b.openingHoursSpecification || b.openingHours ? 1 : 0) - ((a.geo ? 2 : 0) + (a.openingHoursSpecification || a.openingHours ? 1 : 0)));
-    out.place = places[0] || null;
+    // A restaurant, café, museum… with contact or location data.
+    const PLACE = /^(?:restaurant|foodestablishment|cafeorcoffeeshop|bakery|barorpub|winery|brewery|fastfoodrestaurant|icecreamshop|localbusiness|touristattraction|touristdestination|museum|park|lodgingbusiness|hotel|landmarksorhistoricalbuildings|place|nightclub|entertainmentbusiness|sportsactivitylocation|healthandbeautybusiness|hairsalon|beautysalon|nailsalon|dayspa|healthclub|exercisegym|store|clothingstore|sportinggoodsstore|bikestore|bookstore|shoestore|shoppingcenter|movietheater|zoo|aquarium|amusementpark|artgallery|trail|hikingtrail|campground|skiresort|grocerystore|conveniencestore|electronicsstore|hardwarestore|furniturestore|liquorstore|petstore)$/;
+    const places = nodes.filter((n) => types(n).some((t) => PLACE.test(t)) && (n.address || n.geo || n.telephone || n.openingHours || n.openingHoursSpecification || n.hasMenu));
+    // A store locator with several branches is not evidence for any one address.
+    const main = nodes.find((n) => n.mainEntity && !Array.isArray(n.mainEntity))?.mainEntity;
+    const candidates = places.filter((pl) => pl === main || (pl['@id'] && pl['@id'] === main?.['@id']) || matchesPage(pl.url));
+    out.place = places.length === 1 ? places[0] : candidates.length === 1 ? candidates[0] : null;
+    if (places.length > 1 && !out.place) out.types = out.types.filter((type) => !PLACE.test(type));
     // The business behind the site (its name, phone, what it says it is), for a home page with no address.
     const ORG = /^(?:organization|corporation|localbusiness|onlinestore|website)$/;
     out.org = nodes.filter((n) => n.name && types(n).some((t) => ORG.test(t))).sort((a, b) => (types(a).includes('website') ? 1 : 0) - (types(b).includes('website') ? 1 : 0))[0] || null;
@@ -161,10 +174,20 @@
     };
   }
 
+  function matchesPage(url) {
+    const key = (value) => {
+      const u = new URL(value, location.href);
+      for (const k of [...u.searchParams.keys()]) if (/^(utm_|fbclid$|gclid$)/i.test(k)) u.searchParams.delete(k);
+      u.searchParams.sort();
+      return u.origin + u.pathname.replace(/\/+$/, '') + u.search;
+    };
+    return !!url && safe(() => key(url) === key(location.href), false);
+  }
+
   function offerFrom(product) {
     if (!product) return {};
     let offers = product.offers;
-    if (Array.isArray(offers)) offers = offers.find((o) => o && (o.price || o.lowPrice || o.priceSpecification)) || offers[0];
+    if (Array.isArray(offers)) offers = offers.find((o) => matchesPage(o?.url)) || offers.find((o) => o && (o.price || o.lowPrice || o.priceSpecification)) || offers[0];
     if (!offers || typeof offers !== 'object') return {};
     const spec = Array.isArray(offers.priceSpecification) ? offers.priceSpecification[0] : offers.priceSpecification;
     const price = offers.price ?? offers.lowPrice ?? spec?.price ?? spec?.minPrice ?? null;
@@ -342,6 +365,9 @@
   }
 
   function canonical() {
+    // A generic canonical would collapse distinct variants and map pins into one save.
+    if (STALE || /[?&](?:variant|sku|color|size|product_id|pid)=/i.test(location.search)
+        || /^(?:maps\.apple\.com|maps\.google\.|(?:www\.)?google\.[a-z.]+$)/i.test(location.hostname) && /^\/maps|^\/place|^\/$/.test(location.pathname)) return location.href;
     const link = document.querySelector('link[rel="canonical"]');
     const href = link ? abs(link.getAttribute('href')) : '';
     if (href) {
@@ -504,11 +530,18 @@
       imagesFrom(p.image, images);
       result.brand = text(typeof p.brand === 'string' ? p.brand : p.brand?.name);
       result.schemaCategory = text(typeof p.category === 'string' ? p.category : p.category?.name);
+      result.sku = text(p.sku || p.mpn || p.model?.name || (typeof p.model === 'string' ? p.model : '')).slice(0, 80);
+      const fields = {};
+      for (const key of ['color', 'size', 'material', 'pattern', 'model', 'weight', 'width', 'height', 'depth', 'additionalProperty']) {
+        const value = Array.isArray(p[key]) ? p[key].slice(0, 24) : p[key];
+        if (value != null && safe(() => JSON.stringify(value).length <= 8000)) fields[key] = value;
+      }
+      if (Object.keys(fields).length) result.specFields = fields;
       const offer = offerFrom(p);
+      result.availability = offer.availability || '';
       if (offer.price !== null && offer.price !== undefined && offer.price !== '') {
         result.price = offer.price;
         result.currency = offer.currency;
-        result.availability = offer.availability;
       }
       if (result.title) {
         result.source = 'jsonld';
@@ -517,13 +550,22 @@
     }
     if (ld?.breadcrumbs?.length) result.breadcrumbs = ld.breadcrumbs;
     // A place page: its fields travel raw (bounded); the background worker normalizes them (kinds.js).
+    if (!ld.place && !ld.product && !ld.recipe && !ld.article && meta('meta[property="business:contact_data:street_address"]')) {
+      const field = (name) => meta('meta[property="business:contact_data:' + name + '"]');
+      ld.place = { '@type': 'LocalBusiness', name: meta('meta[property="og:title"]') || document.title,
+        address: { streetAddress: field('street_address'), addressLocality: field('locality'), addressRegion: field('region'),
+          postalCode: field('postal_code'), addressCountry: field('country_name') },
+        url: field('website'), telephone: field('phone_number'),
+        geo: { latitude: meta('meta[property="place:location:latitude"]'), longitude: meta('meta[property="place:location:longitude"]') } };
+    }
     if (ld?.place && !ld?.product) {
       const pl = ld.place;
       result.title = result.title || text(pl.name);
       result.description = result.description || text(typeof pl.description === 'string' ? pl.description : '').slice(0, 1000);
       imagesFrom(pl.image, images);
+      const menu = [].concat(pl.hasMenu || pl.menu || [])[0];
       result.place = safe(() => JSON.parse(JSON.stringify({
-        '@type': pl['@type'], name: pl.name, address: pl.address, geo: pl.geo, telephone: pl.telephone, servesCuisine: pl.servesCuisine,
+        '@type': pl['@type'], name: pl.name, url: abs(pl.url), hasMenu: abs(menu?.url || menu?.['@id'] || menu), address: pl.address, geo: pl.geo, telephone: pl.telephone, servesCuisine: pl.servesCuisine,
         priceRange: pl.priceRange, openingHours: pl.openingHours, openingHoursSpecification: Array.isArray(pl.openingHoursSpecification) ? pl.openingHoursSpecification.slice(0, 40) : pl.openingHoursSpecification,
       })), null);
       if (result.title && result.source === 'fallback') result.source = 'jsonld';
@@ -577,6 +619,8 @@
         if (result.source === 'fallback') result.source = 'price-meta';
       }
     }
+    if (!result.availability) result.availability = meta('meta[property="product:availability"], meta[property="og:availability"]');
+    if (!result.sku) result.sku = meta('meta[property="product:retailer_item_id"], meta[itemprop="sku"]');
     if (!result.brand) result.brand = meta('meta[property="product:brand"], meta[property="og:brand"]');
     if (!result.schemaCategory) result.schemaCategory = meta('meta[property="product:category"]') || safe(() => text(document.querySelector('[itemprop="category"]')?.getAttribute('content') || ''), '');
     const store = safe(readStoreTaxonomy, { productType: '', tags: [] });
@@ -597,7 +641,8 @@
       }
     } else {
       result.priceText = String(result.price);
-      const n = Number(String(result.price).replace(/[^\d.,-]/g, '').replace(/,(?=\d{3}(\D|$))/g, ''));
+      // Leave formatted prices to the shared currency parser. Stripping text can join unrelated numbers.
+      const n = Number(result.price);
       result.price = Number.isFinite(n) ? n : null;
     }
     if (!result.breadcrumbs.length) result.breadcrumbs = safe(breadcrumbsFromDom, []);

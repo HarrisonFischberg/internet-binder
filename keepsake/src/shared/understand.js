@@ -33,6 +33,8 @@
 // (importRecipeFromLink) reads the page you paste, takes its own recipe card, or has AI read the recipe
 // from its text, and fills in the same save, labelled "Recipe from <site>" with the link.
 
+import { normalizeUrl } from './url.js';
+import { productSpecs, stockStatus } from './linkReader.js';
 import { uid, nowIso, decodeEntities, parsePrice, prettyRetailer, hostnameOf, formatPrice } from './util.js';
 import { isSocialHost } from './categorizer.js';
 import { hasTopic } from './topics.js';
@@ -141,7 +143,7 @@ const MAIN = { recipe: ['ingredients', 'steps'], workout: ['exercises'] };
 export function planUnderstanding(item, ai, sourceText = '') {
   const current = kindOf(item);
   const mine = new Set(item.userFields || []);
-  const handFiled = item.categorizationSource === 'manual' || mine.has('collectionId') || mine.has('kind');
+  const handFiled = mine.has('details') || item.categorizationSource === 'manual' || mine.has('collectionId') || mine.has('kind');
   let kind = current;
   // Every reel is a video and every carousel reads like an article: on a social post that's its format,
   // not what it's about, so it stays where its topic puts it (AI tips stay with AI).
@@ -157,7 +159,7 @@ export function planUnderstanding(item, ai, sourceText = '') {
   const base = kind !== current ? kindChangePatch(item, kind) : { details: item.details || {} };
   const old = base.details || {};
   // Details you wrote (an empty card is "yours" only by default) are left as they are.
-  const yours = old.source === 'you' && Object.entries(old).some(([k, v]) => !['source', 'drafted'].includes(k) && !empty(v));
+  const yours = mine.has('details') || old.source === 'you' && Object.entries(old).some(([k, v]) => !['source', 'drafted'].includes(k) && !empty(v));
   let details = old;
   if (ai.kind === kind && !yours) {
     const found = sanitizeDetails(kind, { ...ai.details, source: 'ai' });
@@ -553,7 +555,7 @@ export function productFromHtml(html, baseUrl = '') {
       if (p && p.amount > 0) stated.add(p.amount);
       if (price === null && p && p.amount > 0) { price = p.amount; currency = cur || p.currency || ''; }
     }
-    if (!availability && o.availability) availability = /outofstock|soldout|discontinued/i.test(String(o.availability)) ? 'out_of_stock' : /instock|limitedavailability|preorder/i.test(String(o.availability)) ? 'in_stock' : '';
+    if (!availability && o.availability) availability = stockStatus(o.availability);
   }
   if (price === null) {
     const cur = (meta('product:price:currency') || meta('og:price:currency') || meta('priceCurrency')).toUpperCase();
@@ -562,18 +564,9 @@ export function productFromHtml(html, baseUrl = '') {
   }
   if (!availability) {
     const a = meta('product:availability') || meta('og:availability');
-    if (a) availability = /out|sold/i.test(a) ? 'out_of_stock' : 'in_stock';
+    availability = stockStatus(a);
   }
-  const specs = [];
-  const spec = (label, v) => { const value = Array.isArray(v) ? v.map(nameOf).filter(Boolean).join(', ') : nameOf(v); if (value && value.length <= 160) specs.push({ label, value }); };
-  if (product) {
-    spec('Colour', product.color);
-    spec('Material', product.material);
-    spec('Size', product.size);
-    if (product.width || product.height || product.depth) spec('Dimensions', [product.width, product.height, product.depth].map((d) => (d && typeof d === 'object' ? [d.value, d.unitText || d.unitCode].filter(Boolean).join(' ') : d)).filter(Boolean).join(' × '));
-    if (product.weight) spec('Weight', typeof product.weight === 'object' ? [product.weight.value, product.weight.unitText || product.weight.unitCode].filter(Boolean).join(' ') : product.weight);
-    for (const pv of [].concat(product.additionalProperty || []).slice(0, 10)) if (pv && pv.name) spec(text(pv.name).slice(0, 40), pv.value);
-  }
+  const specs = product ? productSpecs(product) : [];
   const name = product ? nameOf(product.name) : '';
   return {
     name: name.slice(0, 200),
@@ -802,9 +795,11 @@ export function planProduct(item, ai, page = null) {
     changes.push({ field: 'kind', from: kindInfo(current).label, to: kindInfo('product').label });
   }
   const sure = ai.confidence >= PRODUCT_CONFIDENCE;
-  const listing = sure ? ai.listing : null;
-  const shop = sure && page && (page.structured || page.title) ? page : null;
   const old = current === 'product' ? item.details || {} : {};
+  const savedURL = old.source === 'page' && old.shopUrl;
+  const compatible = (url) => !savedURL || (url && normalizeUrl(url) === normalizeUrl(savedURL));
+  const listing = sure && compatible(ai.listing?.url) ? ai.listing : null;
+  const shop = sure && page && compatible(page.url || listing?.url) && (page.structured || page.title) ? page : null;
   const yours = old.source === 'you' && Object.entries(old).some(([k, v]) => k !== 'source' && v !== '' && !(Array.isArray(v) && !v.length));
   if (!yours) {
     const specs = [...(shop?.specs || [])];
@@ -824,6 +819,13 @@ export function planProduct(item, ai, page = null) {
       availability: shop?.availability || listing?.availability || '',
       source: shop ? 'page' : 'ai',
     });
+    // An automatic summary cannot replace the saved variant or erase merchant facts.
+    if (old.source === 'page' && old.shopUrl) {
+      for (const key of ['shopUrl', 'shopName', 'shopTitle', 'shopDescription', 'brand', 'model', 'category', 'availability', 'source']) {
+        if (old[key]) details[key] = old[key];
+      }
+      details.specs = linkedSpecs(old, details, []).slice(0, 16);
+    }
     if (JSON.stringify(details) !== JSON.stringify(old)) {
       patch.details = details;
       changes.push({ field: 'product details', from: '—', to: shop ? `from ${details.shopName || 'its shop page'}` : 'AI summary' });

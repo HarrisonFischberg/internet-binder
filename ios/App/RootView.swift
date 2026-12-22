@@ -49,12 +49,10 @@ struct RootView: View {
             #if DEBUG
             // UI tests: -noticeFirstSave posts the notification for the newest save, as the Share Extension does.
             if UserDefaults.standard.bool(forKey: "noticeFirstSave") {
-                while model.saves.isEmpty { try? await Task.sleep(for: .milliseconds(200)) }
-                await SaveNotice.ask()
-                // Time for the test to send Internet Binder to the background first.
-                try? await Task.sleep(for: .seconds(5))
-                let s = model.saves[0]
-                await SaveNotice.post(id: s.id, title: s.title, destination: KindStyle(s.kind).plural)
+                while model.saves.isEmpty && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(200)) }
+                guard let s = model.saves.first, await SaveNotice.ask() else { return }
+                // Schedule while active. A sleeping app can be suspended as soon as the test presses Home.
+                await SaveNotice.post(id: s.id, title: s.title, destination: KindStyle(s.kind).plural, delay: 10)
                 return
             }
             #endif

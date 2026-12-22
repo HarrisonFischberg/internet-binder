@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { normalizeUrl, cleanUrl, isRestrictedUrl, openableUrl } from '../keepsake/src/shared/url.js';
 import { parsePrice, sanitizeUrl, sanitizeText, deepMerge, prettyRetailer } from '../keepsake/src/shared/util.js';
 import { classify, emptyPrefs, learnFromCorrection, forgetCollection, normalizeName, findSimilarCollection, salientTerms, learnedSummary, collectionWords, keywordLabel } from '../keepsake/src/shared/categorizer.js';
-import { defaultCollections, makeCollection } from '../keepsake/src/shared/storage.js';
+import { defaultCollections, makeCollection, createStore, memoryBackend, memoryRecordBackend } from '../keepsake/src/shared/storage.js';
 
 test('normalizeUrl: tracking parameters are ignored, product parameters kept', () => {
   assert.equal(normalizeUrl('https://www.Shop.com/Products/Tent/?utm_source=x&color=red&fbclid=1'), 'shop.com/products/tent?color=red');
@@ -19,6 +19,23 @@ test('normalizeUrl: two Facebook videos or photos, or two Google Maps places, ar
   assert.equal(normalizeUrl('https://maps.google.com/?cid=7654321'), normalizeUrl('https://www.google.com/maps?cid=7654321&hl=en'));
   // Elsewhere cid is still a campaign id.
   assert.equal(normalizeUrl('https://shop.com/tent?cid=123'), 'shop.com/tent');
+});
+
+test('saving Google Maps links keeps each place openable and findable by its numeric ID', async () => {
+  const store = createStore(memoryBackend(), memoryRecordBackend());
+  const first = await store.addItem({ kind: 'place', url: 'https://maps.google.com/?cid=12345678901234567890&utm_source=share' });
+  const second = await store.addItem({ kind: 'place', url: 'https://maps.google.com/?cid=7654321' });
+  assert.equal(first.url, 'https://maps.google.com/?cid=12345678901234567890');
+  assert.notEqual(first.urlKey, second.urlKey);
+  assert.equal((await store.findByUrl('https://www.google.com/maps?cid=12345678901234567890')).id, first.id);
+  assert.equal((await store.findByUrl(second.url)).id, second.id);
+});
+
+test('cleanUrl keeps numeric Maps IDs only on map links', () => {
+  assert.equal(cleanUrl('https://www.google.co.uk/maps/?gclid=ad&cid=123#x'), 'https://www.google.co.uk/maps/?cid=123');
+  assert.equal(cleanUrl('https://maps.google.com/?cid=campaign'), 'https://maps.google.com/');
+  assert.equal(cleanUrl('https://shop.com/?cid=123'), 'https://shop.com/');
+  assert.equal(cleanUrl('https://www.google.com/search?q=tent&cid=123'), 'https://www.google.com/search?q=tent');
 });
 
 test('normalizeUrl: marketplace and Instagram keys', () => {
@@ -61,11 +78,11 @@ test('parsePrice: plain numbers are read whole (fixed in 1.4: ¥1200 used to rea
   assert.deepEqual(parsePrice('$12,345,678.90'), { amount: 12345678.9, currency: 'USD' });
 });
 
-test('parsePrice: Swiss apostrophe thousands', { todo: 'known limitation: CHF 1’200 reads as 1' }, () => {
+test('parsePrice: Swiss apostrophe thousands', () => {
   assert.deepEqual(parsePrice('CHF 1\u2019200'), { amount: 1200, currency: 'CHF' });
 });
 
-test('parsePrice: multi-buy text', { todo: 'known limitation: "2 for $10" reads as 2' }, () => {
+test('parsePrice: multi-buy text', () => {
   assert.equal(parsePrice('2 for $10').amount, 10);
 });
 
@@ -203,4 +220,26 @@ test('mostFirst: most saves first, a tie A–Z (case and numbers read naturally)
   const input = [...rows];
   assert.deepEqual(mostFirst(rows, (r) => r[1], (r) => r[0]).map((r) => r[0]), ['Kitchen', 'Bags 9', 'Bags 10', 'tools', 'Art']);
   assert.deepEqual(rows, input, 'leaves the list it was given alone');
+});
+
+test('Maps retains one numeric cid regardless of campaign position', () => {
+  for (const link of [
+    'https://maps.google.com/?cid=campaign&cid=12345678901234567890',
+    'https://maps.google.com/?cid=12345678901234567890&cid=campaign',
+    'https://maps.google.com/?cid=12345678901234567890&cid=12345678901234567890',
+  ]) {
+    assert.equal(cleanUrl(link), 'https://maps.google.com/?cid=12345678901234567890');
+    assert.equal(normalizeUrl(link), 'google.com/maps?cid=12345678901234567890');
+  }
+});
+
+test('Maps strips conflicting numeric cid values without guessing a place', () => {
+  for (const link of [
+    'https://www.google.com/maps?cid=123&hl=en&cid=456',
+    'https://www.google.com/maps?cid=456&cid=campaign&cid=123&hl=en',
+  ]) {
+    assert.equal(cleanUrl(link), 'https://www.google.com/maps?hl=en');
+    assert.equal(normalizeUrl(link), normalizeUrl('https://www.google.com/maps?hl=en'));
+  }
+  assert.equal(cleanUrl('https://shop.com/?cid=123&cid=123'), 'https://shop.com/');
 });

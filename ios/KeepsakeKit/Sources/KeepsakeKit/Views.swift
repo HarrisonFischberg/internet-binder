@@ -339,6 +339,11 @@ extension Library {
     public func confirmFiling(_ id: String) async throws { try await core.call("views.confirmFiling", [id]) }
 
     /// Edits fields by hand; the shared store records them in `userFields` so AI and lookups leave them alone.
+    public func editSave(_ id: String, patch: [String: Any]) async throws {
+        try await prepare()
+        try await core.call("views.editSave", [id, patch])
+    }
+
     public func update(_ id: String, _ patch: [String: Any]) async throws { try await core.call("store.updateItem", [id, patch]) }
 
     /// Files saves into a collection and learns from it (Chrome's Move / Review).
@@ -494,8 +499,8 @@ extension Library {
         return (r["ids"] as? [String] ?? [], r["lookupsOn"] as? Bool ?? false)
     }
     /// One place for Find on the map: "pinned", "choose" (several it could be) or "unclear".
-    public func mapPlace(_ id: String) async throws -> String {
-        ((try await core.call("views.mapPlace", [id]) as? [String: Any])?["outcome"] as? String) ?? "unclear"
+    public func mapPlace(_ id: String, review: Bool = false) async throws -> String {
+        ((try await core.call("views.mapPlace", [id, review]) as? [String: Any])?["outcome"] as? String) ?? "unclear"
     }
     public func aiLog() async throws -> [AIChange] { try await prepare(); return try await core.call("views.aiLog", as: [AIChange].self) }
     @discardableResult public func undoAI(_ ids: [String]) async throws -> Int { try await core.call("views.undoAi", [ids], as: Int.self) }
@@ -505,7 +510,10 @@ extension Library {
     public func aiBackupReady() async -> Bool { (try? await core.call("views.aiBackupReady") as? Bool) ?? false }
     /// Chrome's Fix with AI for any saves: reads each again (a product from its picture and shop page) and
     /// files the ones in Review the AI is confident about.
-    public func fixWithAI(_ ids: [String]) async throws -> AIFixReport { try await prepare(); return try await core.call("views.fixWithAI", [ids], as: AIFixReport.self) }
+    public func fixWithAI(_ ids: [String], mapPlaces: Bool = false) async throws -> AIFixReport {
+        try await prepare()
+        return try await core.call("views.fixWithAI", [ids, ["mapPlaces": mapPlaces]], as: AIFixReport.self)
+    }
     /// Import recipe from a link: the page you pasted fills this recipe (its recipe card, or AI reads it).
     public func importRecipe(_ id: String, link: String) async throws -> RecipeImport {
         try await prepare()

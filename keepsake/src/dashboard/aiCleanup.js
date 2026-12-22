@@ -510,33 +510,6 @@ function imageLoads(src) {
   });
 }
 
-// --- Settings section -------------------------------------------------------------------------------
-
-export function cleanupSection(ctx) {
-  const scopeSel = UI.selectInput({
-    value: 'all',
-    options: [
-      { value: 'all', label: `All saved items (${scopeItems(ctx, 'all').length})` },
-      { value: 'review', label: `Review (${scopeItems(ctx, 'review').length})` },
-      ...ctx.regularCollections().map((c) => ({ value: c.id, label: `${c.name} (${scopeItems(ctx, c.id).length})` })),
-    ],
-    onChange: () => {},
-    label: 'What to check',
-  });
-  const logLink = el('button', { type: 'button', class: 'btn btn-quiet', onClick: () => ctx.navigate('#ailog') }, ['Change log']);
-  ctx.store.getAiLog().then((log) => {
-    const open = log.filter((e) => !e.undone).length;
-    if (open) logLink.textContent = `Change log (${open})`;
-  });
-  return UI.section('Fix with AI', 'Checks saved items against their live product pages: tidies titles, confirms prices, replaces broken images and files items into the right collection. Confident fixes are applied right away; every change is logged and can be undone.', [
-    UI.settingRow('What to check', scopeSel),
-    el('div', { class: 'actions-row' }, [
-      el('button', { type: 'button', class: 'btn btn-primary', onClick: () => runAiCleanup(ctx, { scope: scopeSel.value }) }, ['Check & fix…']),
-      logLink,
-    ]),
-  ]);
-}
-
 // --- Run AI on imported saves -------------------------------------------------------------------------
 // Bulk imports save without AI and flag each save (needsAi). Before anything goes to your provider, this
 // says how many saves, about how long, and lets you start with the newest few. The run itself is in the

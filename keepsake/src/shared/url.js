@@ -14,6 +14,17 @@ const TRACKING_PARAMS = new Set([
 // v, fbid, story_fbid: Facebook names a video, photo or post by a long number in the query.
 const PARAMS_THAT_IDENTIFY_PRODUCTS = new Set(['variant', 'sku', 'productid', 'product_id', 'pid', 'id', 'p', 'itemid', 'item', 'asin', 'color', 'size', 'v', 'fbid', 'story_fbid']);
 
+// On Maps, cid identifies the place. Keep it as text because IDs can exceed
+// Number.MAX_SAFE_INTEGER. Elsewhere it remains a campaign parameter.
+function googleMapsCid(u) {
+  const host = u.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
+  if (!/^(?:maps\.)?google\.(?:(?:co|com)\.)?[a-z]{2,3}$/.test(host)) return '';
+  if (!host.startsWith('maps.') && !/^\/maps(?:\/|$)/.test(u.pathname)) return '';
+  // Ignore campaign values and avoid choosing a place by parameter order.
+  const ids = new Set(u.searchParams.getAll('cid').filter(value => /^\d+$/.test(value)));
+  return ids.size === 1 ? ids.values().next().value : '';
+}
+
 export function normalizeUrl(input) {
   if (!input) return '';
   let u;
@@ -61,9 +72,8 @@ export function normalizeUrl(input) {
   // Pinterest: the pin's id (any country's site).
   const pin = u.pathname.match(/^\/pin\/(?:[^/]*?--)?(\d{6,25})/);
   if (/(^|\.)pinterest\.[a-z.]{2,8}$/.test(host) && pin) return `pinterest.com/pin/${pin[1]}`;
-  // Google Maps: a place shared by its id (?cid=…). cid is a campaign id everywhere else.
-  const cid = u.searchParams.get('cid') || '';
-  if (/(^|\.)google\.[a-z.]{2,6}$/.test(host) && /^\d+$/.test(cid)) return `google.com/maps?cid=${cid}`;
+  const cid = googleMapsCid(u);
+  if (cid) return `google.com/maps?cid=${cid}`;
 
   const params = [];
   for (const [key, value] of u.searchParams.entries()) {
@@ -83,7 +93,10 @@ export function cleanUrl(input) {
   try {
     const u = new URL(String(input));
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    const placeId = googleMapsCid(u);
+    if (placeId && u.searchParams.getAll('cid').length > 1) u.searchParams.set('cid', placeId);
     for (const key of [...u.searchParams.keys()]) {
+      if (key === 'cid' && placeId) continue;
       const k = key.toLowerCase();
       if (TRACKING_PARAMS.has(k) || k.startsWith('utm_')) u.searchParams.delete(key);
     }

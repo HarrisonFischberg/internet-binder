@@ -24,6 +24,10 @@ extension LibraryModel.AIRun {
 /// closed): Home offers "Finish fixing" with them.
 enum AIFixLeft {
     private static let key = "ks.aiFixLeft"
+    static var mapPlaces: Bool {
+        get { UserDefaults.standard.bool(forKey: "ks.aiFixMapPlaces") }
+        set { UserDefaults.standard.set(newValue, forKey: "ks.aiFixMapPlaces") }
+    }
     static var ids: [String] {
         get { UserDefaults.standard.stringArray(forKey: key) ?? [] }
         set { if newValue.isEmpty { UserDefaults.standard.removeObject(forKey: key) } else { UserDefaults.standard.set(newValue, forKey: key) } }
@@ -114,6 +118,13 @@ final class BackgroundWork {
 }
 
 extension LibraryModel {
+    /// Start every requested AI run full screen. The compact bar is for backgrounded work.
+    func beginAIWork(_ run: AIRun) {
+        workEnd = nil
+        aiRun = run
+        workShowing = true
+    }
+
     /// The progress screen's last page for an AI run: All done, Stopped (you, or a bad key), or Paused (iOS).
     func endWork(_ run: AIRun, summary: String, rest: String) {
         let title = run.cutOff ? "Paused" : run.stopping ? "Stopped" : "All done"
@@ -188,7 +199,7 @@ struct WorkCover: ViewModifier {
     let host: LibraryModel.WorkHost
     @Environment(LibraryModel.self) private var model
     func body(content: Content) -> some View {
-        content.fullScreenCover(isPresented: Binding(get: { model.workShowing && model.workHost == host }, set: { model.workShowing = $0 })) {
+        content.fullScreenCover(isPresented: Binding(get: { model.workShowing && model.activeWorkHost == host }, set: { model.workShowing = $0 })) {
             // A page of its own size: the app window's frame stops short of the cover's bottom edge.
             WorkScreen().environment(\.ksTableFrame, nil)
         }
@@ -357,7 +368,7 @@ struct WorkScreen: View {
             switch phase {
             case .finished:
                 if let undo = model.workEnd?.undo {
-                    Button("Undo all") {
+                    Button(model.workEnd?.lines.count == 1 ? "Undo" : "Undo all") {
                         Haptic.undo()
                         model.toast = nil
                         model.workEnd = nil
@@ -631,8 +642,7 @@ extension LibraryModel {
             workEnd = WorkEnd(title: "All done", text: "Your library is in iCloud. Changes from now on go up by themselves.")
             return
         }
-        aiRun = AIRun(done: 0, total: 240)
-        workShowing = true
+        beginAIWork(AIRun(done: 0, total: 240))
         for (i, chunk) in stride(from: 0, to: picks.count, by: 3).map({ Array(picks[$0..<min($0 + 3, picks.count)]) }).enumerated() {
             aiRun?.current = chunk.map(\.id)
             try? await Task.sleep(for: .seconds(2))

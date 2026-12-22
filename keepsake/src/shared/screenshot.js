@@ -116,6 +116,8 @@ export function screenshotFacts(ocr) {
       for (let i = at + 1; i < texts.length && parts.length < 3; i++) {
         const l = texts[i];
         if (l.h === null || Math.abs(l.h - top.h) > top.h * 0.2 || PRICE.test(l.text)) break;
+        // Equal-sized exercise rows and recipe sections are not wrapped title lines.
+        if (/\b\d{1,2}\s*[x×]\s*\d{1,3}\b|^(?:ingredients|directions|instructions|steps|method)\b/i.test(l.text)) break;
         parts.push(l.text);
       }
       title = parts.join(' ');

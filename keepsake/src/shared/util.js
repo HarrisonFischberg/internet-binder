@@ -112,27 +112,6 @@ export function debounce(fn, wait) {
   };
 }
 
-export function throttle(fn, wait) {
-  let last = 0;
-  let pending = null;
-  return (...args) => {
-    const now = Date.now();
-    const remaining = wait - (now - last);
-    if (remaining <= 0) {
-      clearTimeout(pending);
-      pending = null;
-      last = now;
-      fn(...args);
-    } else if (!pending) {
-      pending = setTimeout(() => {
-        last = Date.now();
-        pending = null;
-        fn(...args);
-      }, remaining);
-    }
-  };
-}
-
 // --- DOM helper (safe by construction) ------------------------------------
 // el('div', { class: 'card', 'aria-label': 'x', onClick: fn }, ['text', childEl])
 export function el(tag, props = {}, children = []) {
@@ -188,9 +167,11 @@ export function parsePrice(text, fallbackCurrency = '') {
   }
   // First number-looking token (supports 1,299.00 / 1.299,00 / 1 299,00 / 45).
   // The grouped form needs at least one separator, so a plain "1200" is read whole (not "120").
-  const m = s.match(/(\d{1,3}(?:[ .,\u202f]\d{3})+(?:[.,]\d{1,2})?(?!\d)|\d+(?:[.,]\d{1,2})?)/);
+  // In a multi-buy offer the leading count is not the amount charged.
+  const priceText = currency ? s.replace(/^\d+\s+for\s+/i, '') : s;
+  const m = priceText.match(/(\d{1,3}(?:[ .,'’\u202f]\d{3})+(?:[.,]\d{1,2})?(?!\d)|\d+(?:[.,]\d{1,2})?)/);
   if (!m) return null;
-  let raw = m[1].replace(/[ \u202f]/g, '');
+  let raw = m[1].replace(/[ '’\u202f]/g, '');
   const lastComma = raw.lastIndexOf(',');
   const lastDot = raw.lastIndexOf('.');
   if (lastComma > -1 && lastDot > -1) {

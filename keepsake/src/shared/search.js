@@ -12,15 +12,17 @@ const words = (s) => normalize(s).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 // The text of a save, by field. `collectionName` comes from the caller (records only hold the id).
 export function searchFields(item, collectionName = '') {
   const d = item.details || {};
-  const flat = (v) => (Array.isArray(v) ? v.map((x) => (x && typeof x === 'object' ? x.name || '' : x)).join(' ') : v ?? '');
+  const flat = (v) => (Array.isArray(v) ? v.map((x) => (x && typeof x === 'object' ? x.name || [x.label, x.value].filter(Boolean).join(' ') : x)).join(' ') : v ?? '');
   return {
     title: normalize(item.title),
     topics: normalize((item.topics || []).join(' ')),
     note: normalize(item.note),
     collection: normalize(collectionName),
-    source: normalize([item.retailer, item.host, item.instagram?.creator, d.channel, d.siteName, d.platform].filter(Boolean).join(' ')),
+    source: normalize([item.retailer, item.host, item.instagram?.creator, d.channel, d.siteName, d.platform, d.shopName, d.brand].filter(Boolean).join(' ')),
     text: normalize([item.price !== null && item.price !== undefined ? String(item.price) : '', item.description, item.instagram?.caption, item.instagram?.collectionName, flat(d.ingredients), flat(d.exercises), d.address, d.locality, d.cuisine,
-      d.author, d.director, flat(d.genres), d.category].filter(Boolean).join(' ')),
+      d.region, d.postalCode, d.country, d.phone, flat(d.hours), item.instagram?.location,
+      d.author, d.director, flat(d.genres), d.category, item.productType, item.wishName, flat(item.tags),
+      d.model, d.shopTitle, d.shopDescription, d.summary, flat(d.features), flat(d.specs), item.currency].filter(Boolean).join(' ')),
   };
 }
 
