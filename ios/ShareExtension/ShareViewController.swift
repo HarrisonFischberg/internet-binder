@@ -56,7 +56,7 @@ final class ShareViewController: UIViewController {
             state.phase = .saving
             state.keepNoticeReady()
             state.sharedOnly = false
-            state.readSkipped = false
+            state.startOver()
             Task { [state] in await state.save(items: items) }
         }
         state.retry()
@@ -183,13 +183,39 @@ final class ShareState {
     var errorMessage: String?
     private(set) var filing = false
     private(set) var savingNote = false
-    private var read: Task<[String: Any], Never>?
+    private var read: Task<ReadShare, Never>?
     var canSkip: Bool { read != nil && read?.isCancelled == false }
-    var readSkipped = false
-    func skipRead() {
-        guard let read, !read.isCancelled else { return }
-        readSkipped = true
-        read.cancel()
+    /// Stops the read: the save is completed with what was shared.
+    func skipRead() { read?.cancel() }
+    /// The bare link, in the library while its page is still being read. The sheet doesn't show it yet, but
+    /// if iOS takes the sheet away now the save is safe and the app finishes it (WaitingShares.swift).
+    private var written: Library.CaptureResult?
+    /// Completing that save, for as long as its page is being read.
+    private var completing: Task<Completion, Never>?
+    /// How completing it went.
+    enum Completion: Sendable {
+        /// The save as it is now, or the post you already had that the link led to.
+        case done(Library.CaptureResult, sharedOnly: Bool)
+        /// Still the bare link: nobody answered (the app tries again), or it couldn't be written.
+        case asItStands
+        /// Undone or deleted meanwhile.
+        case gone
+    }
+    /// How long the sheet says "Saving…" for the page before it shows the save as it stands. A post usually
+    /// answers in well under a second (165 to 300 ms measured), so by 6 s it is a bad connection, which can
+    /// go on for 15 to 20 s before the read gives up; that is long past the point where people swipe away.
+    /// Six seconds still lets a slow phone network, or a short link's two rounds, finish on the card.
+    private static let longestWait: Duration = .seconds(6)
+    /// You put it somewhere yourself, so a read that lands late leaves the card's choice alone.
+    private var moved = false
+    /// The card shows the bare link, and its page may still land.
+    private var stillReading = false
+    /// Try again: nothing was saved the last time.
+    func startOver() {
+        written = nil
+        completing = nil
+        moved = false
+        stillReading = false
     }
     /// Done or Undo was tapped: the sheet is on its way out, so a second tap does nothing.
     private(set) var closing = false
@@ -204,9 +230,14 @@ final class ShareState {
     /// What the standby notice should say now; nil when there's nothing to say (a duplicate, a failure).
     private var standbyNow: SaveNotice.Standby? {
         switch phase {
-        case .saving: .notSavedYet
-        case .saved: save.map { .saved(id: $0.id, title: $0.title, destination: destinationLabel) }
-        case .duplicate, .failed: nil
+        case .saving:
+            // In the library already, with its page still being read: saved, as far as you're concerned.
+            guard let written, let link = written.save else { return .notSavedYet }
+            return .saved(id: link.id, title: link.title, destination: Self.label(written))
+        case .saved:
+            guard let save else { return nil }
+            return .saved(id: save.id, title: save.title, destination: destinationLabel)
+        case .duplicate, .failed: return nil
         }
     }
 
@@ -257,112 +288,240 @@ final class ShareState {
                 await endNotice()
                 return
             }
+            let share: SharedLink? = shared.page.map { SharedLink(page: $0) } ?? (shared.url == nil ? nil : SharedLink(shared.evidence))
+            if let share, library.readsPage(share) {
+                try await saveThenRead(share, attachment: shared.attachment, in: library)
+                return
+            }
             var product: [String: Any]
-            // A post on X opened in Safari: X's page has no text until its script runs, so its embed data is read too.
-            if let page = shared.page {
-                product = await library.withXPost(page)
-                // A page whose own tags said little (a TikTok or Reddit post in Safari): its site's public data too.
-                if product["xBundle"] == nil, ((product["description"] as? String) ?? "").count < 40 { product = await library.withLinkRead(product) }
-            } else if shared.url != nil {
-                let lookup = Task { await library.sharedProduct(evidence: shared.evidence) }
-                read = lookup
-                // Preserve quick metadata responses without holding a usable
-                // caption behind the full public-page timeout on a slow connection.
-                let deadline = shared.evidence.hasStructuredCaption ? Task {
-                    try await Task.sleep(for: .milliseconds(750))
-                    lookup.cancel()
-                } : nil
-                product = await lookup.value
-                deadline?.cancel()
-                read = nil
+            if let share {
+                // Nothing to read, or Settings says not to: this only notes why.
+                product = await library.readShared(share).product
             } else {
                 product = Library.sharedProduct(url: nil, title: shared.title, text: shared.text)
             }
             // A screenshot or photo with no link: its picture and the text read from it, on this device.
-            if shared.page == nil, shared.url == nil, let image = shared.image {
+            if share == nil, let image = shared.image {
                 product = await ImageCapture.product(from: image)
             } else if let provider = shared.attachment, let image = await SharedContent.loadImage(provider) {
-                // Read after the optional public lookup. Only the local capture rules see the OCR.
+                // Only the local capture rules see the OCR.
                 product["attachedOCR"] = await ImageCapture.ocr(from: image)
             }
             let status = (product["igRead"] ?? product["xRead"] ?? product["linkRead"]) as? String
-            sharedOnly = status == "off" || status == "none" ||
-                (readSkipped && product["igBundle"] == nil && product["xBundle"] == nil && product["linkBundle"] == nil)
-            let result = try await library.capture(product: product)
-            if let dup = result.duplicateOf {
-                save = dup
-                // Where it lives: its Lifestyle view, its collection, or Review while it has no home yet.
-                // (capture.js sends an empty collection name for those last two, so it can't be used as is.)
-                let here = dup.hasOwnView ? "kind:\(dup.kind)" : dup.collectionId
-                let homes = (try? await library.destinations()) ?? []
-                destinationLabel = homes.first(where: { $0.value == here })?.label
-                    ?? result.destination.flatMap { $0.isEmpty ? nil : $0 }
-                    ?? (dup.hasOwnView ? KindStyle(dup.kind).plural : "Review")
-                phase = .duplicate
-                ShareTrace.note(session, "already saved")
-                await endNotice()
-                return
-            }
-            guard let s = result.save else {
-                phase = .failed("Internet Binder couldn't read what was shared.")
-                await endNotice()
-                return
-            }
-            save = s
-            // Where it went, as far as the save itself says (the exact name follows below).
-            destinationLabel = s.hasOwnView ? KindStyle(s.kind).plural
-                : (s.collectionId ?? "").isEmpty ? "Review" : (result.destination ?? "")
-            // Wait for destination IDs before allowing a move.
-            ready = false
-            phase = .saved
-            ShareTrace.note(session, "saved")
-            // It's in the library: from here the standby notice says so, before anything else is read or
-            // drawn. iOS has stopped the sheet for memory right after a save; the notice must not say "Not saved yet".
-            Haptic.saved()
-            await pushNoticeBack()
-            // Done is available now. Skip destination artwork if already closing.
-            guard !closing else { return }
-            Haptic.readyFiled()
-            // Rank shelf covers off the main thread while destination IDs load.
-            // A large library should never block the preview or Done button.
-            let covers = Task.detached(priority: .userInitiated) {
-                (try? library.shelf(excluding: s.id)) ?? Library.Shelf()
-            }
-            destinations = (try? await library.destinations()) ?? []
-            guard !closing else { return }
-            let here = s.hasOwnView ? "kind:\(s.kind)" : s.collectionId
-            let needsSuggestions = (here ?? "").isEmpty
-            if needsSuggestions { shelfPreview = await covers.value }
-            guard !closing else { return }
-            if let d = destinations.first(where: { $0.value == here }) {
-                destination = d.value
-                destinationLabel = d.label
-            } else if let here, !here.isEmpty {
-                // If the list read failed, don't claim a persisted save moved to Review.
-                destination = here
-                if destinationLabel.isEmpty { destinationLabel = "Collections" }
-            } else {
-                destination = Self.review
-                destinationLabel = "Review"
-                picks = Library.picks(likely: result.likely, destinations: destinations, counts: shelfPreview.counts, recent: shelfPreview.recent)
-                picksSorted = picks.contains { result.likely.contains($0.value) }
-            }
-            ready = true
-            UIAccessibility.post(notification: .announcement, argument: "Saved to \(destinationLabel)")
-            await pushNoticeBack()
-            if !needsSuggestions { shelfPreview = await covers.value }
-            if picks.isEmpty && !closing {
-                waiting = await Task.detached(priority: .userInitiated) {
-                    (try? library.waiting(excluding: s.id)) ?? Library.Waiting()
-                }.value
-            }
-            library.trim()
+            sharedOnly = status == "off" || status == "none"
+            await show(try await library.capture(product: product), in: library)
         } catch {
             phase = .failed(error.localizedDescription)
             ShareTrace.note(session, "failed")
             ShareLibrary.drop()
             Haptic.refused()
             await endNotice()
+        }
+    }
+
+    /// A link whose page is read: the bare link is in the library before that, and the same save is completed
+    /// when the page lands. Throws only while nothing is saved yet.
+    private func saveThenRead(_ share: SharedLink, attachment: NSItemProvider?, in library: Library) async throws {
+        // An Instagram post is asked for while the shared code is still loading.
+        let early = library.canReadAtOnce(share) ? library.startReading(share) : nil
+        let first: Library.CaptureResult
+        do {
+            first = try await library.begin(share)
+        } catch {
+            early?.cancel()
+            throw error
+        }
+        guard let bare = first.save else {
+            // Already saved: nothing is read for it.
+            early?.cancel()
+            await show(first, in: library)
+            return
+        }
+        written = first
+        ShareTrace.note(session, "link saved")
+        let lookup = early ?? library.startReading(share)
+        read = lookup
+        // Preserve quick metadata responses without holding a usable
+        // caption behind the full public-page timeout on a slow connection.
+        let deadline = share.evidence.hasStructuredCaption ? Task {
+            try await Task.sleep(for: .milliseconds(750))
+            lookup.cancel()
+        } : nil
+        let work = Task { () -> Completion in
+            var page = await lookup.value
+            deadline?.cancel()
+            read = nil
+            // Read after the optional public lookup. Only the local capture rules see the OCR.
+            if let attachment, let image = await SharedContent.loadImage(attachment) {
+                page.product["attachedOCR"] = await ImageCapture.ocr(from: image)
+            } else if page.unanswered, await library.readLater(bare.id) {
+                return .asItStands
+            }
+            do {
+                guard let result = try await library.finish(bare.id, with: page) else { return .gone }
+                return .done(result, sharedOnly: page.sharedOnly)
+            } catch {
+                ShareTrace.note(session, "details not saved")
+                return .asItStands
+            }
+        }
+        completing = work
+        // It's in the library: from here the standby notice says so.
+        await pushNoticeBack()
+        let news = await Self.value(of: work, within: Self.longestWait)
+        switch news {
+        case .done(let result, sharedOnly: let only)?:
+            sharedOnly = only
+            await show(result, in: library)
+            return
+        case .asItStands?:
+            sharedOnly = true
+            await show(first, in: library)
+            return
+        case .gone?:
+            // Removed in the app beside this sheet (iPad): nothing left to show.
+            closing = true
+            await endNotice()
+            finish()
+            return
+        case nil: break
+        }
+        ShareTrace.note(session, "still reading")
+        stillReading = true
+        sharedOnly = true
+        await show(first, in: library)
+        await landed(await work.value, in: library)
+    }
+
+    /// The page landed after the sheet had stopped waiting for it: the card catches up, unless you are on
+    /// your way out. What you chose or typed meanwhile stays (capture.js finishCapture kept it as well).
+    private func landed(_ news: Completion, in library: Library) async {
+        stillReading = false
+        guard !closing, case .done(let result, sharedOnly: let only) = news else { return }
+        ShareTrace.note(session, "details landed")
+        if let kept = result.duplicateOf {
+            // The bare link gave way to the post you already had, so what you typed goes on that one.
+            let typed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !typed.isEmpty { try? await library.saveShareNote([kept.note ?? "", typed].filter { !$0.isEmpty }.joined(separator: " "), for: kept.id) }
+            shelf = nil
+            await show(result, in: library)
+            return
+        }
+        guard let s = result.save else { return }
+        sharedOnly = only
+        save = s
+        guard !moved, !filing, !savingNote, shelf == nil else { return }
+        let homes = (try? await library.destinations()) ?? destinations
+        guard !moved, !filing, !savingNote, !closing else { return }
+        destinations = homes
+        place(result, s)
+        UIAccessibility.post(notification: .announcement, argument: "Saved to \(destinationLabel)")
+        await pushNoticeBack()
+        library.trim()
+    }
+
+    /// What `task` gives, or nil when it takes longer than `limit`. The task itself carries on.
+    private static func value(of task: Task<Completion, Never>, within limit: Duration) async -> Completion? {
+        let (news, post) = AsyncStream.makeStream(of: Completion?.self)
+        let waiting = Task {
+            post.yield(await task.value)
+            post.finish()
+        }
+        let timer = Task {
+            do { try await Task.sleep(for: limit) } catch { return }
+            post.yield(nil)
+            post.finish()
+        }
+        defer {
+            timer.cancel()
+            waiting.cancel()
+        }
+        for await first in news { return first }
+        return nil
+    }
+
+    /// Where a save went, as far as the save itself says.
+    private static func label(_ result: Library.CaptureResult) -> String {
+        guard let s = result.save else { return "" }
+        return s.hasOwnView ? KindStyle(s.kind).plural
+            : (s.collectionId ?? "").isEmpty ? "Review" : (result.destination ?? "")
+    }
+
+    /// Puts what was saved on the sheet: the save and where it went, or the one it duplicates.
+    private func show(_ result: Library.CaptureResult, in library: Library) async {
+        if let dup = result.duplicateOf {
+            save = dup
+            // Where it lives: its Lifestyle view, its collection, or Review while it has no home yet.
+            // (capture.js sends an empty collection name for those last two, so it can't be used as is.)
+            let here = dup.hasOwnView ? "kind:\(dup.kind)" : dup.collectionId
+            let homes = (try? await library.destinations()) ?? []
+            destinationLabel = homes.first(where: { $0.value == here })?.label
+                ?? result.destination.flatMap { $0.isEmpty ? nil : $0 }
+                ?? (dup.hasOwnView ? KindStyle(dup.kind).plural : "Review")
+            phase = .duplicate
+            ShareTrace.note(session, "already saved")
+            await endNotice()
+            return
+        }
+        guard let s = result.save else {
+            phase = .failed("Internet Binder couldn't read what was shared.")
+            await endNotice()
+            return
+        }
+        save = s
+        // Where it went, as far as the save itself says (the exact name follows below).
+        destinationLabel = Self.label(result)
+        // Wait for destination IDs before allowing a move.
+        ready = false
+        phase = .saved
+        ShareTrace.note(session, "saved")
+        // It's in the library: from here the standby notice says so, before anything else is read or
+        // drawn. iOS has stopped the sheet for memory right after a save; the notice must not say "Not saved yet".
+        Haptic.saved()
+        await pushNoticeBack()
+        // Done is available now. Skip destination artwork if already closing.
+        guard !closing else { return }
+        Haptic.readyFiled()
+        // Rank shelf covers off the main thread while destination IDs load.
+        // A large library should never block the preview or Done button.
+        let covers = Task.detached(priority: .userInitiated) {
+            (try? library.shelf(excluding: s.id)) ?? Library.Shelf()
+        }
+        destinations = (try? await library.destinations()) ?? []
+        guard !closing else { return }
+        let needsSuggestions = !s.hasOwnView && (s.collectionId ?? "").isEmpty
+        if needsSuggestions { shelfPreview = await covers.value }
+        guard !closing else { return }
+        place(result, s)
+        ready = true
+        UIAccessibility.post(notification: .announcement, argument: "Saved to \(destinationLabel)")
+        await pushNoticeBack()
+        if !needsSuggestions { shelfPreview = await covers.value }
+        if picks.isEmpty && !closing {
+            waiting = await Task.detached(priority: .userInitiated) {
+                (try? library.waiting(excluding: s.id)) ?? Library.Waiting()
+            }.value
+        }
+        library.trim()
+    }
+
+    /// The card's destination for a save, and the likeliest homes when it is waiting in Review.
+    private func place(_ result: Library.CaptureResult, _ s: Save) {
+        let here = s.hasOwnView ? "kind:\(s.kind)" : s.collectionId
+        destinationLabel = Self.label(result)
+        picks = []
+        if let d = destinations.first(where: { $0.value == here }) {
+            destination = d.value
+            destinationLabel = d.label
+        } else if let here, !here.isEmpty {
+            // If the list read failed, don't claim a persisted save moved to Review.
+            destination = here
+            if destinationLabel.isEmpty { destinationLabel = "Collections" }
+        } else {
+            destination = Self.review
+            destinationLabel = "Review"
+            picks = Library.picks(likely: result.likely, destinations: destinations, counts: shelfPreview.counts, recent: shelfPreview.recent)
+            picksSorted = picks.contains { result.likely.contains($0.value) }
         }
     }
 
@@ -412,6 +571,7 @@ final class ShareState {
     private func file(destination value: String, creating name: String? = nil) {
         guard !filing, !savingNote, !closing, ready, let save, let library else { return }
         filing = true
+        moved = true
         Task {
             defer { filing = false }
             do {
@@ -452,6 +612,7 @@ final class ShareState {
             await endNotice()
             do {
                 try await library.undoSave(save.id)
+                read?.cancel()
                 Haptic.undo()
                 closeThen { [self] in await sendToICloud(save.id) }
             } catch {
@@ -505,11 +666,18 @@ final class ShareState {
             closing = true
             savingNote = false
             Haptic.filed()
+            // Its page is still being read: a little longer, so what goes to iCloud is the finished save. If
+            // that isn't enough (or iOS stops the extension first), the app finishes it.
+            let reading = stillReading ? completing : nil
             closeThen { [self] in
+                var id = save.id, title = save.title
+                if let reading, case .done(let result, sharedOnly: _)? = await Self.value(of: reading, within: .milliseconds(2500)),
+                   let now = result.save ?? result.duplicateOf { id = now.id; title = now.title }
                 await endNotice()
-                await SaveNotice.post(id: save.id, title: save.title, destination: destinationLabel)
-                try? await library.confirmFiling(save.id)
-                await sendToICloud(save.id)
+                await SaveNotice.post(id: id, title: title, destination: destinationLabel)
+                // Only a place you were shown for the finished save is one you agreed to.
+                if reading == nil { try? await library.confirmFiling(id) }
+                await sendToICloud(id)
             }
         }
     }

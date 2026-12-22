@@ -74,7 +74,7 @@ Internet Binder has no server, no account, no analytics and no advertising. It c
   `www.wikidata.org` (a film's title and year), `openlibrary.org` (a book's title and author); posters and
   covers load from Wikimedia Commons and `covers.openlibrary.org`.
 - **Instagram**, only when you share an Instagram post or reel into Internet Binder: that post's public page
-  on `www.instagram.com`, fetched once without cookies or your account, to save its caption, creator,
+  on `www.instagram.com`, fetched without cookies or your account, to save its caption, creator,
   date and picture (Chrome's "Read post details"). Settings → Instagram → Read posts you share turns it off.
 - **X**, only when you share a post on X into Internet Binder: that post's public embed data on
   `cdn.syndication.twimg.com` (and `publish.twitter.com` if that doesn't answer), fetched without cookies or
@@ -86,6 +86,11 @@ Internet Binder has no server, no account, no analytics and no advertising. It c
   Read links you share turns it off. Pictures on a save load from whatever site the save came from. With Optional
   AI on, the shop or reference page the provider's search found, and a link you paste into Import recipe, are
   read from their own sites too.
+
+A shared link is saved first and read after. If the share sheet closes before that read finishes, or nothing
+answers (no connection, say), the app reads the link the next time it is open: the same request to the same site,
+under the same settings, up to six times over about a day. Until then the link and the text shared with it are
+also kept in Internet Binder's storage on this device, and are removed once the save is finished or deleted.
 
 The app has no list of every site it may contact. Only the requests for your AI provider (the provider's own
 address, or the https address you entered as a custom base URL) and for Lookups are checked against a list built

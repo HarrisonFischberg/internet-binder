@@ -43,8 +43,7 @@ extension Library {
         guard let url = (product["canonicalUrl"] as? String) ?? (product["url"] as? String), XPost.isPost(url) else { return product }
         var p = product
         p["isXPost"] = true
-        let settings = (try? await settings()) ?? [:]
-        if (settings["x"] as? [String: Any])?["readPostDetails"] as? Bool == false { p["xRead"] = "off"; return p }
+        if !mayRead(url) { p["xRead"] = "off"; return p }
         try? await prepare()
         guard let bundle = await XPost.read(url, core: core, transport: transport) else { p["xRead"] = "none"; return p }
         p["xBundle"] = bundle

@@ -250,11 +250,21 @@ public final class KeepsakeCore: @unchecked Sendable {
                 return try db.swap(store, ops: ops) ? "" : "conflict"
             } catch { return err(error) }
         }
+        // Saves and settings in one transaction (WaitingShares.swift).
+        let swapBoth: @convention(block) (String, String) -> String = { itemsJSON, settingsJSON in
+            do {
+                let items = try JSONSerialization.jsonObject(with: Data(itemsJSON.utf8)) as? [[Any]] ?? []
+                let settings = try JSONSerialization.jsonObject(with: Data(settingsJSON.utf8)) as? [[Any]] ?? []
+                let itemOps = items.map { (key: $0[0] as? String ?? "", expected: $0[1] as? String, next: $0[2] as? String, fact: $0.count > 3 ? $0[3] as? String : nil) }
+                let settingOps = settings.map { (key: $0[0] as? String ?? "", expected: $0[1] as? String, next: $0[2] as? String) }
+                return try db.swapBoth(items: itemOps, settings: settingOps) ? "" : "conflict"
+            } catch { return err(error) }
+        }
         let clear: @convention(block) (String) -> String = { json in
             do { try db.clear(strings(json)); return "" } catch { return err(error) }
         }
         for (k, v) in [("all", all as Any), ("get", get), ("byIndex", byIndex), ("count", count), ("put", put),
-                       ("remove", remove), ("swap", swap), ("clear", clear), ("liveCounts", liveCounts), ("missingFacts", missingFacts),
+                       ("remove", remove), ("swap", swap), ("swapBoth", swapBoth), ("clear", clear), ("liveCounts", liveCounts), ("missingFacts", missingFacts),
                        ("setFacts", setFacts), ("listItems", listItems), ("itemsRevision", itemsRevision), ("trashedBefore", trashedBefore)] {
             o.setObject(v, forKeyedSubscript: k as NSString)
         }
@@ -282,7 +292,11 @@ public final class KeepsakeCore: @unchecked Sendable {
         let clear: @convention(block) () -> String = {
             do { try db.clearSettings(); return "" } catch { return "\(error)" }
         }
-        for (k, v) in [("get", get as Any), ("set", set), ("remove", remove), ("clear", clear)] {
+        let text: @convention(block) (String) -> String? = { try? db.settingText($0) }
+        let texts: @convention(block) (String) -> String = { prefix in
+            String(decoding: (try? JSONSerialization.data(withJSONObject: (try? db.settingTexts(prefix: prefix)) ?? [])) ?? Data("[]".utf8), as: UTF8.self)
+        }
+        for (k, v) in [("get", get as Any), ("set", set), ("remove", remove), ("clear", clear), ("text", text), ("texts", texts)] {
             o.setObject(v, forKeyedSubscript: k as NSString)
         }
         return o

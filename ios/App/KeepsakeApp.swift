@@ -333,16 +333,33 @@ final class LibraryModel {
 
     /// The after-save work that's turned on (AI tidy, Lifestyle fill-in), for saves made in the Share
     /// Extension or while the app was away, and Apple Intelligence reading a few saves it hasn't yet
-    /// (views.readOnDevice). Runs quietly, one run at a time; changes appear as they land.
+    /// (views.readOnDevice). First, shared links whose page the share sheet didn't get to read are read
+    /// (Library.finishWaiting). Runs quietly, one run at a time; changes appear as they land.
     func finishSaves() {
         guard let library, !finishing else { return }
         finishing = true
         Task {
+            if await library.finishWaiting() > 0 { refresh() }
             try? await library.finishSaves()
             finishing = false
             refresh()
+            await finishSoon(library)
         }
     }
+    /// A link shared just before you opened the app may still be the share sheet's to read (it has 25 seconds
+    /// before the app takes over), and one that got no answer is tried again after a minute: while the app
+    /// stays open, come back for those. Anything due later waits for the next time it opens.
+    private func finishSoon(_ library: Library) async {
+        waitingRead?.cancel()
+        guard let wait = await library.nextWaiting(), wait <= 90 else { return }
+        waitingRead = Task {
+            // At least 15 seconds apart, however many are due.
+            do { try await Task.sleep(for: .seconds(max(wait + 0.5, 15))) } catch { return }
+            waitingRead = nil
+            finishSaves()
+        }
+    }
+    @ObservationIgnored private var waitingRead: Task<Void, Never>?
     @ObservationIgnored private var finishing = false
 
     /// Whether the Fix with AI buttons show (after Settings turns Optional AI on or off, or a key changes).
