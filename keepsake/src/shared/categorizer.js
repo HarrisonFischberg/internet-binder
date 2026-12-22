@@ -26,7 +26,7 @@
 // An optional AI provider (src/ai/provider.js) can be layered on top by callers.
 
 import { DEFAULT_TAXONOMY, STOPWORDS } from './taxonomy.js';
-import { TOPICS, TOPIC_ALIASES } from './topics.js';
+import { TOPICS, TOPIC_ALIASES, hasTopic } from './topics.js';
 import { EXTRA_ALIASES, EXTRA_WORDS, TRIM, EXTRA_TOPICS, EXTRA_TOPIC_ALIASES, CURIOUS_TOPIC, CURIOUS_ALIASES, RELATED, SOCIAL_SOFT, TAX_ALIASES } from './topic-vocab.js';
 import { lightSuffix, emojiWords, spellEmoji, FOREIGN_COMMON, glossWords, makeSplitter } from './terms.js';
 import { CLUSTERS } from './clusters.js';
@@ -1756,7 +1756,7 @@ export function classify(product, context = {}) {
     if (LAB.tiles && tileRanking) {
       // What stays first: the collection it files to, or the two your keywords tied between.
       const pin = !result.isInbox ? [result.collectionId] : result.suggested && result.confidence === 0.5 && /^Your keywords match both/.test(result.reason) ? result.alternatives.slice(0, 2).map((a) => a.collectionId) : [];
-      result.alternatives = labTiles(tileRanking, pin, prefs, collections, product, reranked ? result.alternatives : null);
+      result.alternatives = labTiles(tileRanking, pin, prefs, collections, product, reranked ? result.alternatives : null, LAB.tileRun && result.isInbox && !pin.length && social ? runOf(prefs, collections, context.now) : null);
       if (result.isInbox && !pin.length && result.suggested !== undefined) result.suggested = result.alternatives.find((a) => !a.prior) || null;
     }
     if (LAB.trace) LAB.trace({ ...(feat || {}), confidence: result.confidence, isInbox: result.isInbox, collectionName: result.collectionName }, product);
@@ -1906,8 +1906,16 @@ function tilePriors(prefs, collections) {
   return prior;
 }
 
+// The collection you put the last save in, when that was minutes ago (LAB.tileRun): saves made in one
+// sitting mostly go to one place.
+function runOf(prefs, collections, now) {
+  const last = (Array.isArray(prefs?.corrections) ? prefs.corrections : []).at(-1);
+  const age = (Number.isFinite(Number(now)) ? Number(now) : Date.now()) - Date.parse(last?.at);
+  return age >= 0 && age <= LAB.tileRun * 6e4 ? collections.find((c) => c.id === last.to) || null : null;
+}
+
 // `order` (optional): tiles already put in order (by the exemplars), kept as they are before the padding.
-function labTiles(ranked, pin, prefs, collections, product, order = null) {
+function labTiles(ranked, pin, prefs, collections, product, order = null, run = null) {
   const prior = tilePriors(prefs, collections);
   const p = (id) => (id ? prior.get(id) || 0 : 0);
   const top = ranked[0]?.score || 0;
@@ -1927,6 +1935,7 @@ function labTiles(ranked, pin, prefs, collections, product, order = null) {
     const r = ranked.find((x) => x.cand.id === id);
     if (r) push(alt(r));
   }
+  if (run) push({ collectionId: run.id, collectionName: run.name, taxonomyKey: run.taxonomyKey || null, score: Math.round((ranked.find((x) => x.cand.id === run.id)?.score || 0) * 10) / 10, isNew: false });
   if (order) for (const a of order) { if (out.length < 4) push(a); }
   else for (const { r } of scored) if (out.length < 4) push(alt(r));
   const want = Number(LAB.tileFill) || 0;
@@ -2407,6 +2416,7 @@ function teach(next, product, fromId, toId, options) {
     for (const k of Object.keys(hp)) if (!hp[k]) delete hp[k];
     next.retailerPrefs[host] = hp;
   }
+  if (LAB.kindLink && !options.library && product?.kind === 'link' && isSocialPost(product)) teachKind(next, product, null, 'link', L.confirm);
   if (LAB.exemplars) rememberExemplar(next, product, terms, toId, options);
   // The log is of changes you made; keeping a suggestion isn't one.
   if (options.confirm) return;
@@ -2467,7 +2477,7 @@ export function learnFromSaves(saves, prefs) {
 function teachSaves(saves, prefs) {
   const next = copyForLearning(prefs);
   for (const s of saves || []) {
-    if (s?.collectionId && s.title) teach(next, s, null, s.collectionId, { confirm: true, weight: libraryLessonWeight(s) });
+    if (s?.collectionId && s.title) teach(next, s, null, s.collectionId, { confirm: true, weight: libraryLessonWeight(s), library: true });
     if (s?.title && isSocialPost(s) && (LEARNED_KINDS.has(s.kind) || s.kind === 'link')) teachKind(next, s, null, s.kind, lesson().confirm);
   }
   pruneTerms(next, 1);
@@ -2549,12 +2559,19 @@ export function learnedKindOf(product, prefs) {
     if ((g !== who && !learnable(g)) || !learned[g]) continue;
     for (const k of Object.keys(learned[g])) {
       const w = learnedWeight(learned[g], k);
-      if (!(w > 0) || (g !== who && kindShare(learned[g], k) < KIND_WORD_SHARE)) continue;
+      if (!(w > 0) || (g !== who && kindShare(learned[g], k) < (LAB.kindShare ?? KIND_WORD_SHARE))) continue;
       score[k] = (score[k] || 0) + w;
       (why[k] ||= []).push([g, w]);
     }
   }
   const [top, second] = Object.entries(score).sort((a, b) => b[1] - a[1]);
+  if (top && LAB.kindMin && top[1] < LAB.kindMin) return null;
+  if (top && LAB.kindTopic && hasTopic({ title: product.title, description: product.description }, ['AI', 'Programming'])) return null;
+  if (top && LAB.kindWords) {
+    const words = why[top[0]].map(([g]) => g).filter((g) => !g.includes(' '));
+    const lead = new Set(tokenize(product.title || '').map(stem));
+    if (!words.includes(who) && (words.length < LAB.kindWords || (LAB.kindLead && !words.some((g) => lead.has(g))))) return null;
+  }
   if (!top || !LEARNED_KINDS.has(top[0]) || top[1] < KIND_MIN_SCORE || (second && second[1] > top[1] * 0.5)) return null;
   return { kind: top[0], score: top[1], words: why[top[0]].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([g]) => g) };
 }
