@@ -333,16 +333,45 @@ final class LibraryModel {
 
     /// The after-save work that's turned on (AI tidy, Lifestyle fill-in), for saves made in the Share
     /// Extension or while the app was away, and Apple Intelligence reading a few saves it hasn't yet
-    /// (views.readOnDevice). Runs quietly, one run at a time; changes appear as they land.
+    /// (views.readOnDevice). First, shared links whose page the share sheet didn't get to read are read
+    /// (Library.finishWaiting). Runs quietly, one run at a time; changes appear as they land.
     func finishSaves() {
         guard let library, !finishing else { return }
         finishing = true
         Task {
+            if await library.finishWaiting() > 0 { refresh() }
+            // Before the work below: it can take half a minute (Apple Intelligence), and a waiting link is due sooner.
+            await finishSoon(library)
             try? await library.finishSaves()
             finishing = false
             refresh()
+            if finishMore { finishMore = false; finishSaves() }
         }
     }
+    /// A link shared just before you opened the app may still be the share sheet's to read (it has 25 seconds
+    /// before the app takes over), and one that got no answer is tried again after a minute: while the app
+    /// stays open, come back for those. Anything due later waits for the next time it opens.
+    private func finishSoon(_ library: Library) async {
+        let next = await library.nextWaiting()
+        waitingRead?.cancel()
+        waitingRead = nil
+        guard let wait = next, wait <= 90 else { return }
+        waitingRead = Task {
+            // At least 15 seconds apart, however many are due.
+            try? await Task.sleep(for: .seconds(max(wait + 0.5, 15)))
+            // From here nothing can cancel it: a read that is cancelled keeps only what was shared.
+            guard !Task.isCancelled else { return }
+            waitingRead = nil
+            if await library.finishWaiting() > 0 {
+                refresh()
+                // The finished saves get the after-save work too, once the run under way is over.
+                if finishing { finishMore = true } else { finishSaves() }
+            }
+            await finishSoon(library)
+        }
+    }
+    @ObservationIgnored private var finishMore = false
+    @ObservationIgnored private var waitingRead: Task<Void, Never>?
     @ObservationIgnored private var finishing = false
 
     /// Whether the Fix with AI buttons show (after Settings turns Optional AI on or off, or a key changes).

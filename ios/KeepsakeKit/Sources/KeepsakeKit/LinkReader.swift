@@ -139,8 +139,7 @@ extension Library {
             if product["price"] as? NSNumber != nil, !(product["sku"] as? String ?? "").isEmpty { return product }
         }
         var p = product
-        let settings = (try? await settings()) ?? [:]
-        if (settings["links"] as? [String: Any])?["readShared"] as? Bool == false { p["linkRead"] = "off"; return p }
+        if !mayRead(url) { p["linkRead"] = "off"; return p }
         try? await prepare()
         guard let bundle = await LinkReader.read(url, core: core, transport: transport) else { p["linkRead"] = "none"; return p }
         if let destination = bundle["mapURL"] as? String {

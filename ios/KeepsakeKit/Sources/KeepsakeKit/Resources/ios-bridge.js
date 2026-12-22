@@ -8,14 +8,21 @@
 //   swap(store, "[[key, expectedBodyOrNull, nextBodyOrNull], …]") → ""|"conflict"|error
 //   clear("[stores]") → ""|error
 //   liveCounts(column) → "{value: count}" (items not in the Trash, counted without reading bodies)
-//   listItems() → "[...]" (items not in the Trash, newest first, without the pictures stored inside them:
-//     `image` is "data:image/stored;<length>" and the app reads the picture when it draws it)
+//   has(store, key, field) → boolean: the record is there and, unless field is '', its value has that field
+//   listChanges(revision) → the items not in the Trash, newest first, without the pictures stored inside them
+//     (`image` is "data:image/stored;<length>" and the app reads the picture when it draws it), as what
+//     changed since the list was read at `revision` (-1: never): "{}" nothing, {revision, items} every item,
+//     or {revision, ids, changed}: every item's id in order and the items that changed. The revision moves on
+//     every write to an item, from any process.
 //   trashedBefore(isoDate) → "[keys]" (items in the Trash since before that date)
-//   itemsRevision() → number (moves on every write to an item, from any process; -1 if unreadable)
+//   swapBoth("[item ops as swap takes them]", "[[settingKey, expectedTextOrNull, nextTextOrNull], …]")
+//     → ""|"conflict"|error (saves and settings in one transaction: all of it lands, or none)
 // __native.kv: get("[keys]") → "{...}", set("{...}") → ""|error, remove("[keys]"), clear()
+//   text(key) → "..." | null     texts(prefix) → "[[key, text], …]" (values as stored, for swapBoth)
 
 (function () {
-  const S = KeepsakeCore.storage;
+  const K = KeepsakeCore;
+  const S = K.storage;
   const check = (r) => {
     if (r === '' || r === undefined || r === null) return;
     if (/full|SQLITE_FULL/i.test(r)) throw new S.StorageFullError();
@@ -78,6 +85,18 @@
   // How many unread saves Apple Intelligence reads each time the app opens or a save finishes.
   const DEVICE_SWEEP = 12;
 
+  // The learned words (~300 KB) are parsed once while a call runs, however often it asks for them: SQLite is
+  // still read each time, so another process's change is seen. What's shared is never changed in place: every
+  // lesson copies what it touches (categorizer.js copyForLearning; tests/incremental-list.test.mjs checks).
+  // Dropped when the call ends, so the Share Extension doesn't hold it.
+  let running = 0;
+  let parsedPrefs = null;
+  const parsed = (store, key, raw) => {
+    if (store !== 'kv' || key !== 'prefs' || !running) return loaded(store, JSON.parse(raw));
+    if (parsedPrefs?.raw !== raw) parsedPrefs = { raw, value: JSON.parse(raw) };
+    return parsedPrefs.value;
+  };
+
   function nativeRecordBackend() {
     const n = __native.db;
     const listeners = new Set();
@@ -85,9 +104,10 @@
     return {
       kind: 'sqlite',
       async all(store) { const list = JSON.parse(n.all(store)); return store === 'items' ? list.map(S.unpackImages) : list; },
-      async get(store, key) { const s = n.get(store, String(key)); return s == null ? undefined : loaded(store, JSON.parse(s)); },
+      async get(store, key) { const s = n.get(store, String(key)); return s == null ? undefined : parsed(store, String(key), s); },
       async byIndex(store, index, value) { const list = JSON.parse(n.byIndex(store, index, value == null ? '' : String(value))); return store === 'items' ? list.map(S.unpackImages) : list; },
       async count(store) { return n.count(store); },
+      async has(store, key) { return n.has(store, String(key), ''); },
       async put(store, records) { if (!records.length) return; check(n.put(store, JSON.stringify(records.map((r) => row(store, r))))); emit([store]); },
       async remove(store, keys) { if (!keys.length) return; check(n.remove(store, JSON.stringify(keys))); emit([store]); },
       // Atomic read-modify-write: read, apply fn, then write only if nothing changed underneath
@@ -98,11 +118,15 @@
           const results = [];
           for (const key of keys) {
             const raw = n.get(store, String(key));
-            const next = fn(raw == null ? undefined : loaded(store, JSON.parse(raw)));
+            const next = fn(raw == null ? undefined : parsed(store, String(key), raw));
             if (next === undefined) continue;
             if (next === null) { if (raw != null) ops.push([String(key), raw, null]); continue; }
-            ops.push([String(key), raw == null ? null : raw, stored(store, next), store === 'items' ? factOf(next) : null]);
-            results.push(structuredClone(next));
+            const body = stored(store, next);
+            results.push(store === 'kv' ? next : structuredClone(next));
+            // A lesson that taught nothing (or a forgotten save no import knew) is not a write: the learned
+            // words would be stored, and sent to iCloud, again for nothing.
+            if (store === 'kv' && body === raw) continue;
+            ops.push([String(key), raw == null ? null : raw, body, store === 'items' ? factOf(next) : null]);
           }
           if (!ops.length) return results;
           const r = n.swap(store, JSON.stringify(ops));
@@ -139,13 +163,22 @@
   // Saves for lists, search and counts, read without their pictures (~35 KB each, stored twice): the
   // whole library with pictures took seconds to parse here and hundreds of MB to hold. Read-only: never
   // write one of these back (its picture is a marker), read the save with store.getItem first.
-  // Parsed once per change: SQLite moves itemsRevision on every write to a save, from any process, so a
-  // search keystroke or a view read again with nothing changed reuses the list. Callers get their own
-  // array; the saves in it are shared, so treat them as read-only too.
+  // A search keystroke or a view read again with nothing changed reuses the list; after a write (from any
+  // process) only the saves that changed are read and parsed, and the others stay the same objects, so
+  // what search keeps beside each one (searchText) still holds. Callers get their own array; the saves in
+  // it are shared, so treat them as read-only too.
   let listed = { revision: -1, items: [] };
   const listItems = () => {
-    const revision = __native.db.itemsRevision();
-    if (revision < 0 || revision !== listed.revision) listed = { revision, items: JSON.parse(__native.db.listItems()) };
+    let r = JSON.parse(__native.db.listChanges(listed.revision));
+    if (r.ids) {
+      const byId = new Map(listed.items.map((i) => [i.id, i]));
+      for (const i of r.changed) byId.set(i.id, i);
+      const items = r.ids.map((id) => byId.get(id));
+      // A save that is in neither would mean a write the change log missed: read them all.
+      if (items.includes(undefined)) r = JSON.parse(__native.db.listChanges(-1));
+      else listed = { revision: r.revision, items };
+    }
+    if (r.items) listed = { revision: r.revision, items: r.items };
     return listed.items.slice();
   };
 
@@ -157,16 +190,172 @@
   store.purgeTrash = async (opts = {}) => {
     const cutoff = new Date((opts.now ?? Date.now()) - (opts.olderThanDays ?? S.TRASH_DAYS ?? 30) * 864e5).toISOString();
     const oldGoals = (await records.all('goals')).some((g) => g.deletedAt && g.deletedAt < cutoff);
-    if (!oldGoals && !JSON.parse(__native.db.trashedBefore(cutoff)).length) return 0;
-    return purgeTrash(opts);
+    const old = JSON.parse(__native.db.trashedBefore(cutoff));
+    if (old.length) await store.deleteForever(old);
+    // Goals ended long ago on a workout you kept: rare, and the shared purge reads every save to get to them.
+    if (oldGoals) await purgeTrash(opts);
+    return old.length;
   };
 
+  // Once per library: whether it already learned is asked first, so the list isn't read for nothing.
   const learnFromLibrary = store.learnFromLibrary.bind(store);
-  store.learnFromLibrary = () => learnFromLibrary(listItems());
+  store.learnFromLibrary = async () => {
+    const learned = (field) => __native.db.has('kv', 'prefs', field);
+    return learned('libraryLearnedAt') && learned('libraryKindsLearnedAt') ? 0 : learnFromLibrary(listItems());
+  };
 
   // A save from the Share Sheet: Chrome's capture rules (src/shared/capture.js), same as the toolbar.
   // The after-save fill-in (AI, Lookups) isn't wired on iOS yet, so its hooks do nothing.
   globalThis.capture = (product, options) => KeepsakeCore.capture.saveCapture(store, product, options || {});
+
+  // --- saved first, read after ---------------------------------------------------------------------
+  // The Share Sheet writes a shared link as a save before its page is read (capture.js startCapture) and
+  // completes that save when the read lands (finishCapture). Until then the save has a note here, one
+  // setting per save: device only (never synced, never on the save itself, which older builds and iCloud
+  // would strip or spread). A read that never finished (iOS stopped the sheet, no network) is finished by
+  // the app from this note. The app and the Share Extension both work on these, so every step is one
+  // SQLite transaction that only lands if neither the save nor its note changed underneath.
+  //   { at, next, tries, options, share, base, learn }
+  //   share: what was shared, as Swift reads it again (Library.SharedLink)      base: the save as first written
+  //   next: nobody else picks it up before this time (being read now, or waiting to try again)
+  const WAITING = 'keepsake_ios_waiting:';
+  // Longer than the slowest read takes to give up (X, two tries of 10 s; a short link, two of 8 s; Instagram, 15 s).
+  const READ_LEASE = 25e3;
+  // After a read that got no answer (no network, a busy site): 1 min, 10 min, 1 h, 6 h, 1 day. The first
+  // read is the sheet's own; after the sixth the save is completed with what the link says by itself.
+  const READ_AGAIN = [60e3, 600e3, 36e5, 6 * 36e5, 24 * 36e5];
+  const READ_TRIES = READ_AGAIN.length + 1;
+  const db = __native.db;
+  const kv = __native.kv;
+  const noteOf = (id) => kv.text(WAITING + id);
+  const waitingNotes = () => JSON.parse(kv.texts(WAITING)).map(([key, text]) => ({ id: key.slice(WAITING.length), text, note: JSON.parse(text) }));
+  const waitingIds = () => new Set(waitingNotes().map((w) => w.id));
+  // Changes a note only if it is still the one read; false when it isn't (or is gone).
+  const setNote = (id, text, next) => {
+    const r = db.swapBoth('[]', JSON.stringify([[WAITING + id, text, next && JSON.stringify(next)]]));
+    if (r === 'conflict') return false;
+    check(r);
+    return true;
+  };
+  const itemOp = (id, was, item) => [id, was, item && stored('items', item), item && factOf(item)];
+
+  // iCloud keeps one of two saves of the same link (SyncDedupe.swift), and it may keep the other device's id
+  // with this one's bare fields. The note then belongs to the save that is left. Its id, or null when there
+  // is none (deleted for good): the note goes.
+  const rehome = (id, text) => {
+    const { base } = JSON.parse(text);
+    const left = base?.urlKey ? JSON.parse(db.byIndex('items', 'urlKey', base.urlKey)).find((i) => !i.deletedAt && i.id !== id) : null;
+    const move = left && noteOf(left.id) == null;
+    const r = db.swapBoth('[]', JSON.stringify([[WAITING + id, text, null], ...(move ? [[WAITING + left.id, null, text]] : [])]));
+    if (r !== 'conflict') check(r);
+    return left ? left.id : null;
+  };
+  globalThis.waiting = {
+    // Saves the bare link now. The same answer as capture(): the save, or the one it duplicates.
+    async begin(product, options, share) {
+      const r = await K.capture.startCapture(store, product, options || {});
+      if (r.duplicate) return r;
+      if (db.count('items') >= S.LIMITS.maxItems) throw new Error('Item limit reached');
+      const now = Date.now();
+      const note = { at: now, next: now + READ_LEASE, tries: 1, options: options || {}, share, base: r.item };
+      check(db.swapBoth(JSON.stringify([itemOp(r.item.id, null, r.item)]), JSON.stringify([[WAITING + r.item.id, null, JSON.stringify(note)]])));
+      return r;
+    },
+    // Completes it with what the read found (`product`, as capture() takes it). The same answer as
+    // capture(), or { gone: true } when you undid or deleted it meanwhile: it never comes back.
+    async finish(id, product) {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const text = noteOf(id);
+        const was = db.get('items', id);
+        const current = was == null ? null : loaded('items', JSON.parse(was));
+        if (!current && text != null) {
+          const kept = rehome(id, text);
+          if (!kept) return { ok: true, gone: true };
+          id = kept;
+          continue;
+        }
+        // In the Trash: the note stays, so a save you restore is still read.
+        if (!current || current.deletedAt) return { ok: true, gone: true };
+        // Completed already, by the other process.
+        if (text == null) return { ok: true, item: current, collection: null, classification: null };
+        const note = JSON.parse(text);
+        const done = await K.capture.finishCapture(store, note.base, current, product, note.options);
+        const ops = [];
+        let saved = done.item;
+        if (done.twin) {
+          const twinWas = db.get('items', done.twin.id);
+          if (twinWas == null) continue;
+          const twin = loaded('items', JSON.parse(twinWas));
+          const carried = done.carry(twin);
+          saved = carried || twin;
+          ops.push(itemOp(id, was, null));
+          ops.push(carried ? itemOp(twin.id, twinWas, carried) : [twin.id, twinWas, twinWas, factOf(twin)]);
+        } else ops.push(itemOp(id, was, done.item));
+        const r = db.swapBoth(JSON.stringify(ops), JSON.stringify([[WAITING + id, text, null]]));
+        if (r === 'conflict') continue;
+        check(r);
+        return done.settle(saved, note.learn);
+      }
+      throw new Error('Internet Binder could not finish this save because the library kept changing.');
+    },
+    // The next save whose read never finished, newest first, marked as being read: { id, share, last }, or
+    // null. last: it has had all its tries, so finish it with the link alone.
+    async claim() {
+      const now = Date.now();
+      // A clock set back leaves times far ahead: those are due as well.
+      const due = waitingNotes().filter((w) => w.note.next <= now || w.note.next > now + 2 * 864e5).sort((a, b) => b.note.at - a.note.at);
+      for (const { id, text, note } of due) {
+        const raw = db.get('items', id);
+        // Merged into another device's save of the same link: that one is read, the next time round.
+        if (raw == null) { rehome(id, text); continue; }
+        // In the Trash: nothing to read unless you restore it.
+        if (JSON.parse(raw).deletedAt) { setNote(id, text, { ...note, next: now + 864e5 }); continue; }
+        const last = note.tries >= READ_TRIES;
+        if (setNote(id, text, { ...note, next: now + READ_LEASE, tries: note.tries + 1 })) return { id, share: note.share, last };
+      }
+      return null;
+    },
+    // Nothing answered: tried again later. False when that was the last try (finish it as it is).
+    async again(id) {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const text = noteOf(id);
+        if (text == null) return true;
+        const note = JSON.parse(text);
+        if (note.tries >= READ_TRIES) return false;
+        if (setNote(id, text, { ...note, next: Date.now() + READ_AGAIN[note.tries - 1] })) return true;
+      }
+      return true;
+    },
+    // How long until the next one is due, in milliseconds (0: now); -1 when nothing waits.
+    async soon() {
+      const next = waitingNotes().map((w) => w.note.next);
+      return next.length ? Math.max(0, Math.min(...next) - Date.now()) : -1;
+    },
+  };
+
+  // A bare link teaches the sorter nothing: a move made now teaches when the save is complete (its note
+  // remembers how strongly), and keeping it where it is says nothing about where the finished save goes.
+  const moveItems = store.moveItems.bind(store);
+  store.moveItems = async (ids, collectionId, options = {}) => {
+    const learn = options.learn ?? 'light';
+    const bare = !learn ? new Set() : ids.length > 1 ? waitingIds() : new Set(ids.filter((id) => noteOf(id) != null));
+    const later = ids.filter((id) => {
+      if (!bare.has(id)) return false;
+      const text = noteOf(id);
+      return text != null && setNote(id, text, { ...JSON.parse(text), learn });
+    });
+    const now = ids.filter((id) => !later.includes(id));
+    if (now.length || !later.length) await moveItems(now, collectionId, options);
+    if (later.length) await moveItems(later, collectionId, { ...options, learn: false });
+  };
+  // Erasing the library takes what was shared to it as well.
+  const clearAll = store.clearAll.bind(store);
+  store.clearAll = async () => {
+    await clearAll();
+    kv.remove(JSON.stringify(waitingNotes().map((w) => WAITING + w.id)));
+  };
+  const confirmFiling = store.confirmFiling.bind(store);
+  store.confirmFiling = async (id) => (noteOf(id) != null ? false : confirmFiling(id));
 
   // Fills in key facts for saves stored without one (older rows). Run once when the library opens.
   globalThis.backfillFacts = () => {
@@ -179,7 +368,6 @@
   };
 
   // What the screens list, decided by Chrome's own functions (the dashboard does the same).
-  const K = KeepsakeCore;
 
   // Once per device: posts an older version made into products by a guess, which you have since taken off
   // the Wish List, become plain posts again (wishlist.js undoWishStamps; Undo is in the change log).
@@ -324,10 +512,17 @@
       const items = (await Promise.all(ids.map((id) => store.getItem(id)))).filter(Boolean);
       if (target.startsWith('kind:')) {
         const kind = target.slice(5);
-        for (const it of items) await store.updateItem(it.id, K.kinds.kindChangePatch(it, kind, { yours: true }), { by: 'kind' });
+        for (const it of items) {
+          const now = await store.updateItem(it.id, K.kinds.kindChangePatch(it, kind, { yours: true }), { by: 'kind' });
+          // A bare link teaches nothing: its lesson comes when its page has been read (finishCapture).
+          if (noteOf(it.id) == null) await store.learnKindMove(now, K.kinds.kindOf(it), kind);
+        }
         return K.kinds.kindInfo(kind).plural;
       }
-      for (const it of items) if (K.kinds.hasOwnView(K.kinds.kindOf(it))) await store.updateItem(it.id, { kind: K.kinds.shoppingKindFor(it), details: {} }, { by: 'kind' });
+      for (const it of items) if (K.kinds.hasOwnView(K.kinds.kindOf(it))) {
+        const now = await store.updateItem(it.id, { kind: K.kinds.shoppingKindFor(it), details: {} }, { by: 'kind' });
+        if (noteOf(it.id) == null) await store.learnKindMove(now, K.kinds.kindOf(it), 'link');
+      }
       await store.moveItems(items.map((i) => i.id), target, { learn: learn || 'light' });
       const col = await store.getCollection(target);
       return col ? col.name : 'collection';
@@ -434,7 +629,8 @@
       // Read again: a save the tidy found to be a recipe or place is filled in now. A save your provider
       // hasn't read yet (you moved it into a Lifestyle view) is filled in again.
       // An imported save waiting for Run AI (needsAi) gets its Lookups only, once.
-      const todo = listItems().filter((i) => K.capture.FILLED_KINDS.includes(K.kinds.kindOf(i)) && (!filled.has(i.id) || (aiOn && !i.understoodAt && !i.needsAi))).slice(0, 20);
+      const bare = waitingIds();
+      const todo = listItems().filter((i) => !bare.has(i.id) && K.capture.FILLED_KINDS.includes(K.kinds.kindOf(i)) && (!filled.has(i.id) || (aiOn && !i.understoodAt && !i.needsAi))).slice(0, 20);
       const deps = fillDeps();
       for (const it of todo) {
         await K.fill.fillSave(store, it.id, {}, { ...deps, deviceOnly: true });
@@ -456,7 +652,9 @@
         await store.backend.set({ keepsake_ios_page_since: since });
       }
       const tried = new Set(raw.keepsake_ios_page_read || []);
-      const todo = listItems().filter((i) => !i.deletedAt && !tried.has(i.id) && !i.needsAi && i.captureState !== 'pending' && (i.createdAt || '') >= since && K.understand.ownStorePage(i)).slice(0, 6);
+      // A bare link whose page is still to be read (waiting, above) isn't a save to work on yet.
+      const bare = waitingIds();
+      const todo = listItems().filter((i) => !bare.has(i.id) && !i.deletedAt && !tried.has(i.id) && !i.needsAi && i.captureState !== 'pending' && (i.createdAt || '') >= since && K.understand.ownStorePage(i)).slice(0, 6);
       if (!todo.length) return 0;
       // Marked first, so a page that stops the run (or the app) isn't tried again and again.
       for (const i of todo) tried.add(i.id);
@@ -481,7 +679,8 @@
       if (!K.provider.localModelReady() || resting()) return 0;
       const raw = await store.backend.get(['keepsake_ios_device_read']);
       const tried = new Set(raw.keepsake_ios_device_read || []);
-      const todo = listItems().filter((i) => !i.understoodAt && !tried.has(i.id) && i.captureState !== 'pending').slice(0, DEVICE_SWEEP);
+      const bare = waitingIds();
+      const todo = listItems().filter((i) => !bare.has(i.id) && !i.understoodAt && !tried.has(i.id) && i.captureState !== 'pending').slice(0, DEVICE_SWEEP);
       if (!todo.length) return 0;
       // Marked first, so a save that stops the run (or the app) isn't tried again and again.
       for (const i of todo) tried.add(i.id);
@@ -753,7 +952,11 @@
       await store.updatePrefs({ learnedKinds: token.learnedKinds });
     },
     // Undoing a save that just happened removes it outright (background.js UNDO_SAVE).
-    async undoSave(id) { await store.deleteForever([id]); },
+    async undoSave(id) {
+      // The note first: a save undone is never looked for again.
+      kv.remove(JSON.stringify([WAITING + id]));
+      await store.deleteForever([id]);
+    },
     // Done on the share card with the save still where Internet Binder put it: the sorter learns a little.
     async confirmFiling(id) { return store.confirmFiling(id); },
     // Wish List (shared/wishlist.js): everything still to buy, from every collection and Review, with the
@@ -838,6 +1041,7 @@
   // Calls `path` (e.g. "store.importJSON" or "KeepsakeCore.kinds.kindOf") with JSON arguments and
   // reports the JSON result. The only way Swift runs shared code: no string-built scripts.
   globalThis.__call = function (path, argsJSON, ok, fail) {
+    running++;
     Promise.resolve().then(() => {
       const parts = path.split('.');
       let self = globalThis;
@@ -845,7 +1049,7 @@
       const fn = self[parts[parts.length - 1]];
       if (typeof fn !== 'function') throw new Error(`No function ${path}`);
       return fn.apply(self, JSON.parse(argsJSON));
-    }).then(
+    }).finally(() => { if (!--running) parsedPrefs = null; }).then(
       (v) => ok(v === undefined ? 'null' : JSON.stringify(v)),
       (e) => fail(String((e && e.message) || e) + (e && e.name ? `|${e.name}` : '')),
     );

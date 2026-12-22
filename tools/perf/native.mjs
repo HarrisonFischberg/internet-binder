@@ -12,26 +12,32 @@ const SPECS = {
   checkins: { table: 'checkin', keyField: 'id', columns: ['goalId', 'at'].sort(), indexes: ['goalId'] },
   kv: { table: 'kv', keyField: 'key', columns: [], indexes: [] },
 };
-const LIST_BODY = `CASE WHEN json_extract(body, '$.image') LIKE 'data:image/%'
+// The item_revision and item_change tables and triggers, as the app makes them: the SQL of those migrations
+// read out of RecordDatabase.swift, so a mistake in it fails the tests here too.
+const swift = readFileSync(new URL('../../ios/KeepsakeKit/Sources/KeepsakeKit/RecordDatabase.swift', import.meta.url), 'utf8');
+export const migration = (name) => {
+  const sql = swift.split(`registerMigration("${name}"`)[1]?.match(/"""([\s\S]*?)"""/)?.[1];
+  if (!sql) throw new Error(`No migration ${name} in RecordDatabase.swift`);
+  return sql;
+};
+export const LIST_BODY = `CASE WHEN json_extract(body, '$.image') LIKE 'data:image/%'
   THEN json_set(json_remove(body, '$.images'), '$.image', 'data:image/stored;' || length(json_extract(body, '$.image')))
   ELSE json_remove(body, '$.images') END`;
 
 export function open(path = ':memory:', { coreSrc, bridgeSrc }) {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
-  const has = db.prepare("SELECT name FROM sqlite_master WHERE name = 'item'").get();
-  if (!has) {
+  const has = (table) => !!db.prepare('SELECT name FROM sqlite_master WHERE name = ?').get(table);
+  if (!has('item')) {
     for (const s of Object.values(SPECS)) {
       db.exec(`CREATE TABLE "${s.table}" ("key" TEXT PRIMARY KEY NOT NULL, ${s.columns.map((c) => `"${c}",`).join(' ')} "body" TEXT NOT NULL)`);
       for (const c of s.indexes) db.exec(`CREATE INDEX "${s.table}_${c}" ON "${s.table}"("${c}")`);
     }
     db.exec(`ALTER TABLE item ADD COLUMN fact TEXT;
-      CREATE TABLE setting ("key" TEXT PRIMARY KEY NOT NULL, "value" TEXT NOT NULL);
-      CREATE TABLE item_revision ("n" INTEGER NOT NULL); INSERT INTO item_revision VALUES (0);
-      CREATE TRIGGER item_revision_insert AFTER INSERT ON item BEGIN UPDATE item_revision SET n = n + 1; END;
-      CREATE TRIGGER item_revision_update AFTER UPDATE ON item BEGIN UPDATE item_revision SET n = n + 1; END;
-      CREATE TRIGGER item_revision_delete AFTER DELETE ON item BEGIN UPDATE item_revision SET n = n + 1; END;`);
+      CREATE TABLE setting ("key" TEXT PRIMARY KEY NOT NULL, "value" TEXT NOT NULL);`);
+    db.exec(migration('v7-item-revision'));
   }
+  if (!has('item_change')) db.exec(migration('v8-item-change'));
   const meter = { calls: {}, reset() { this.calls = {}; } };
   const metered = (name, fn) => (...a) => {
     const t = performance.now();
@@ -46,16 +52,18 @@ export function open(path = ':memory:', { coreSrc, bridgeSrc }) {
     const obj = JSON.parse(body);
     const key = obj[s.keyField];
     if (!key) throw new Error(`A ${store} record has no ${s.keyField}`);
-    const cols = ['key', ...s.columns, 'body'];
-    db.prepare(`INSERT OR REPLACE INTO "${s.table}" (${cols.map((c) => `"${c}"`).join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(key, ...s.columns.map((c) => col(obj[c])), body);
-    if (store === 'items') db.prepare('UPDATE item SET fact = ? WHERE key = ?').run(fact ?? null, key);
+    const items = store === 'items';
+    const cols = ['key', ...s.columns, ...(items ? ['fact'] : []), 'body'];
+    db.prepare(`INSERT OR REPLACE INTO "${s.table}" (${cols.map((c) => `"${c}"`).join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(key, ...s.columns.map((c) => col(obj[c])), ...(items ? [fact ?? null] : []), body);
   };
-  const tx = (fn) => { db.exec('BEGIN IMMEDIATE'); try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; } };
+  const tx = (fn, begin = 'BEGIN IMMEDIATE') => { db.exec(begin); try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; } };
   const bodies = (rows) => '[' + rows.map((r) => r.body).join(',') + ']';
   const safe = (fn) => { try { fn(); return ''; } catch (e) { return String(e.message || e); } };
+  // swap compares with this too, natively: only `get` hands the body to JavaScript, so only that is metered.
+  const bodyOf = (store, key) => db.prepare(`SELECT body FROM "${SPECS[store].table}" WHERE key = ?`).get(key)?.body ?? null;
   const ndb = {
     all: (store) => bodies(db.prepare(`SELECT body FROM "${SPECS[store].table}" ORDER BY rowid`).all()),
-    get: (store, key) => db.prepare(`SELECT body FROM "${SPECS[store].table}" WHERE key = ?`).get(key)?.body ?? null,
+    get: bodyOf,
     byIndex: (store, index, value) => {
       const s = SPECS[store];
       if (!s.columns.includes(index)) return JSON.stringify(JSON.parse(ndb.all(store)).filter((r) => String(r[index] ?? '') === value));
@@ -68,8 +76,21 @@ export function open(path = ':memory:', { coreSrc, bridgeSrc }) {
       try {
         return tx(() => {
           const ops = JSON.parse(json);
-          for (const [key, expected] of ops) if ((ndb.get(store, key) ?? null) !== (expected ?? null)) return 'conflict';
+          for (const [key, expected] of ops) if (bodyOf(store, key) !== (expected ?? null)) return 'conflict';
           for (const [key, , next, fact] of ops) next == null ? db.prepare(`DELETE FROM "${SPECS[store].table}" WHERE key = ?`).run(key) : upsert(store, next, fact);
+          return '';
+        });
+      } catch (e) { return String(e.message || e); }
+    },
+    swapBoth: (itemsJSON, settingsJSON) => {
+      try {
+        return tx(() => {
+          const items = JSON.parse(itemsJSON);
+          const settings = JSON.parse(settingsJSON);
+          for (const [key, expected] of items) if ((ndb.get('items', key) ?? null) !== (expected ?? null)) return 'conflict';
+          for (const [key, expected] of settings) if (kv.text(key) !== (expected ?? null)) return 'conflict';
+          for (const [key, , next, fact] of items) next == null ? db.prepare('DELETE FROM item WHERE key = ?').run(key) : upsert('items', next, fact);
+          for (const [key, , next] of settings) next == null ? db.prepare('DELETE FROM setting WHERE key = ?').run(key) : db.prepare('INSERT OR REPLACE INTO setting (key, value) VALUES (?, ?)').run(key, next);
           return '';
         });
       } catch (e) { return String(e.message || e); }
@@ -78,6 +99,22 @@ export function open(path = ':memory:', { coreSrc, bridgeSrc }) {
     liveCounts: (column) => JSON.stringify(Object.fromEntries(db.prepare(`SELECT "${column}" AS value, COUNT(*) AS n FROM item WHERE deletedAt IS NULL AND "${column}" IS NOT NULL AND "${column}" != '' GROUP BY "${column}"`).all().map((r) => [r.value, r.n]))),
     missingFacts: () => bodies(db.prepare('SELECT body FROM item WHERE fact IS NULL').all()),
     setFacts: (json) => safe(() => tx(() => { for (const [id, f] of Object.entries(JSON.parse(json))) db.prepare('UPDATE item SET fact = ? WHERE key = ?').run(f, id); })),
+    has: (store, key, field = '') => !!db.prepare(`SELECT 1 FROM "${SPECS[store].table}" WHERE key = ?1 AND (?2 = '' OR json_extract(body, '$.value.' || ?2) IS NOT NULL)`).get(key, field),
+    // RecordDatabase.listChanges: in one read, so what it answers is one moment of the database.
+    listChanges: (since) => tx(() => {
+      const revision = db.prepare('SELECT n FROM item_revision').get().n;
+      if (since === revision) return '{}';
+      if (since >= 0 && since < revision) {
+        const order = db.prepare('SELECT key FROM item WHERE deletedAt IS NULL ORDER BY createdAt DESC, rowid').all().map((r) => r.key);
+        const changed = db.prepare('SELECT COUNT(*) AS n FROM item_change WHERE n > ?').get(since).n;
+        if (changed * 2 <= order.length) {
+          const rows = db.prepare(`SELECT ${LIST_BODY} AS body FROM item_change CROSS JOIN item ON item.key = item_change.key WHERE item_change.n > ? AND item.deletedAt IS NULL`).all(since);
+          return `{"revision":${revision},"ids":${JSON.stringify(order)},"changed":${bodies(rows)}}`;
+        }
+      }
+      return `{"revision":${revision},"items":${bodies(db.prepare(`SELECT ${LIST_BODY} AS body FROM item WHERE deletedAt IS NULL ORDER BY createdAt DESC, rowid`).all())}}`;
+    }, 'BEGIN'),
+    // What listChanges replaced: only for `npm run perf -- --repo` on a checkout from before it.
     listItems: () => bodies(db.prepare(`SELECT ${LIST_BODY} AS body FROM item WHERE deletedAt IS NULL ORDER BY createdAt DESC`).all()),
     itemsRevision: () => db.prepare('SELECT n FROM item_revision').get().n,
     trashedBefore: (cutoff) => JSON.stringify(db.prepare('SELECT key FROM item WHERE deletedAt IS NOT NULL AND deletedAt < ?').all(cutoff).map((r) => r.key)),
@@ -92,6 +129,8 @@ export function open(path = ':memory:', { coreSrc, bridgeSrc }) {
     set: (json) => safe(() => tx(() => { for (const [k, v] of Object.entries(JSON.parse(json))) db.prepare('INSERT OR REPLACE INTO setting (key, value) VALUES (?, ?)').run(k, JSON.stringify(v)); })),
     remove: (json) => safe(() => { for (const k of JSON.parse(json)) db.prepare('DELETE FROM setting WHERE key = ?').run(k); }),
     clear: () => safe(() => db.exec('DELETE FROM setting')),
+    text: (key) => db.prepare('SELECT value FROM setting WHERE key = ?').get(key)?.value ?? null,
+    texts: (prefix) => JSON.stringify(db.prepare('SELECT key, value FROM setting WHERE substr(key, 1, ?) = ?').all(prefix.length, prefix).map((r) => [r.key, r.value])),
   };
   for (const k of Object.keys(ndb)) ndb[k] = metered(`db.${k}`, ndb[k]);
   for (const k of Object.keys(kv)) kv[k] = metered(`kv.${k}`, kv[k]);

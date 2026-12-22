@@ -363,3 +363,45 @@ test('a word you use in workouts and everywhere else does not make a post a work
   // The word that is only ever a workout still decides.
   assert.equal(learnedKindOf(igPost('Daily mobility flow for stiff hips #mobility'), prefs)?.kind, 'workout');
 });
+
+test('words you file into a collection count against a learned kind, with nothing extra stored', () => {
+  let prefs = emptyPrefs();
+  for (let i = 0; i < 4; i++) prefs = learnFromSaves([{ ...igPost(`Mobility drill number ${'abcd'[i]} for hips #mobility`), kind: 'workout' }], prefs);
+  const post = igPost('Mobility startup raises money #mobility');
+  assert.equal(learnedKindOf(post, prefs)?.kind, 'workout');
+  // The same words, moved into a collection as the apps do it: the kind is a plain link by then.
+  const kinds = JSON.stringify(prefs.learnedKinds);
+  for (let i = 0; i < 2; i++) prefs = learnFromCorrection({ ...post, kind: 'link' }, null, 'stocks', prefs);
+  assert.equal(learnedKindOf(post, prefs), null);
+  assert.equal(JSON.stringify(prefs.learnedKinds), kinds, 'read when sorting, not written');
+  assert.equal(learnedKindOf(igPost('Daily drill for stiff hips'), prefs)?.kind, 'workout', 'words only workouts use still say so');
+});
+
+test('a run of saves: the collection you just put one in is the first tile; it never files or renames the suggestion', () => {
+  const cols = [makeCollection({ name: 'Coffee setup' }), makeCollection({ name: 'Friday dump' })];
+  const [cafe, dump] = cols;
+  let prefs = learnFromCorrection(igPost('Grinder dial in for espresso'), null, cafe.id, emptyPrefs());
+  prefs = learnFromCorrection(igPost('Unrelated sunset clip'), null, dump.id, prefs);
+  const at = Date.parse(prefs.corrections.at(-1).at);
+  const post = igPost('Grinder jokes');
+  const soon = classify(post, { collections: cols, prefs, now: at + 5 * 6e4 });
+  const later = classify(post, { collections: cols, prefs, now: at + 31 * 6e4 });
+  assert.equal(soon.isInbox, true);
+  assert.equal(soon.alternatives[0].collectionId, dump.id);
+  assert.equal(soon.suggested.collectionId, cafe.id, 'the suggestion is still what the words say');
+  assert.equal(later.alternatives[0].collectionId, cafe.id);
+  assert.equal(later.isInbox, true);
+  // When the words already say the same place, it is simply first.
+  const same = classify(igPost('Sunset jokes'), { collections: cols, prefs, now: at + 6e4 });
+  assert.equal(same.alternatives[0].collectionId, dump.id);
+  assert.equal(same.suggested.collectionId, dump.id);
+});
+
+test('shop products filed with a word do not hold it back once you say a post is a workout', () => {
+  let prefs = emptyPrefs();
+  const workout = (t) => ({ ...igPost(t), kind: 'workout' });
+  for (const t of ['Kettlebell swing flow', 'Kettlebell clean ladder', 'Kettlebell press drill']) prefs = learnKindFromCorrection(workout(t), 'link', 'workout', prefs);
+  for (const t of ['Cast iron kettlebell 16kg', 'Adjustable kettlebell set', 'Competition kettlebell']) prefs = learnFromCorrection({ title: t, kind: 'product' }, null, 'gym', prefs, { strong: true });
+  for (const t of ['Slow kettlebell tempo', 'Kettlebell basics']) prefs = learnKindFromCorrection(workout(t), 'link', 'workout', prefs);
+  assert.equal(learnedKindOf(igPost('Kettlebell for busy mornings'), prefs)?.kind, 'workout');
+});
