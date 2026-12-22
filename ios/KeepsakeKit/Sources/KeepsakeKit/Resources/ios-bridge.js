@@ -8,10 +8,13 @@
 //   swap(store, "[[key, expectedBodyOrNull, nextBodyOrNull], …]") → ""|"conflict"|error
 //   clear("[stores]") → ""|error
 //   liveCounts(column) → "{value: count}" (items not in the Trash, counted without reading bodies)
-//   listItems() → "[...]" (items not in the Trash, newest first, without the pictures stored inside them:
-//     `image` is "data:image/stored;<length>" and the app reads the picture when it draws it)
+//   has(store, key, field) → boolean: the record is there and, unless field is '', its value has that field
+//   listChanges(revision) → the items not in the Trash, newest first, without the pictures stored inside them
+//     (`image` is "data:image/stored;<length>" and the app reads the picture when it draws it), as what
+//     changed since the list was read at `revision` (-1: never): "{}" nothing, {revision, items} every item,
+//     or {revision, ids, changed}: every item's id in order and the items that changed. The revision moves on
+//     every write to an item, from any process.
 //   trashedBefore(isoDate) → "[keys]" (items in the Trash since before that date)
-//   itemsRevision() → number (moves on every write to an item, from any process; -1 if unreadable)
 // __native.kv: get("[keys]") → "{...}", set("{...}") → ""|error, remove("[keys]"), clear()
 
 (function () {
@@ -78,6 +81,18 @@
   // How many unread saves Apple Intelligence reads each time the app opens or a save finishes.
   const DEVICE_SWEEP = 12;
 
+  // The learned words (~300 KB) are parsed once while a call runs, however often it asks for them: SQLite is
+  // still read each time, so another process's change is seen. What's shared is never changed in place: every
+  // lesson copies what it touches (categorizer.js copyForLearning; tests/incremental-list.test.mjs checks).
+  // Dropped when the call ends, so the Share Extension doesn't hold it.
+  let running = 0;
+  let parsedPrefs = null;
+  const parsed = (store, key, raw) => {
+    if (store !== 'kv' || key !== 'prefs' || !running) return loaded(store, JSON.parse(raw));
+    if (parsedPrefs?.raw !== raw) parsedPrefs = { raw, value: JSON.parse(raw) };
+    return parsedPrefs.value;
+  };
+
   function nativeRecordBackend() {
     const n = __native.db;
     const listeners = new Set();
@@ -85,9 +100,10 @@
     return {
       kind: 'sqlite',
       async all(store) { const list = JSON.parse(n.all(store)); return store === 'items' ? list.map(S.unpackImages) : list; },
-      async get(store, key) { const s = n.get(store, String(key)); return s == null ? undefined : loaded(store, JSON.parse(s)); },
+      async get(store, key) { const s = n.get(store, String(key)); return s == null ? undefined : parsed(store, String(key), s); },
       async byIndex(store, index, value) { const list = JSON.parse(n.byIndex(store, index, value == null ? '' : String(value))); return store === 'items' ? list.map(S.unpackImages) : list; },
       async count(store) { return n.count(store); },
+      async has(store, key) { return n.has(store, String(key), ''); },
       async put(store, records) { if (!records.length) return; check(n.put(store, JSON.stringify(records.map((r) => row(store, r))))); emit([store]); },
       async remove(store, keys) { if (!keys.length) return; check(n.remove(store, JSON.stringify(keys))); emit([store]); },
       // Atomic read-modify-write: read, apply fn, then write only if nothing changed underneath
@@ -98,11 +114,15 @@
           const results = [];
           for (const key of keys) {
             const raw = n.get(store, String(key));
-            const next = fn(raw == null ? undefined : loaded(store, JSON.parse(raw)));
+            const next = fn(raw == null ? undefined : parsed(store, String(key), raw));
             if (next === undefined) continue;
             if (next === null) { if (raw != null) ops.push([String(key), raw, null]); continue; }
-            ops.push([String(key), raw == null ? null : raw, stored(store, next), store === 'items' ? factOf(next) : null]);
-            results.push(structuredClone(next));
+            const body = stored(store, next);
+            results.push(store === 'kv' ? next : structuredClone(next));
+            // A lesson that taught nothing (or a forgotten save no import knew) is not a write: the learned
+            // words would be stored, and sent to iCloud, again for nothing.
+            if (store === 'kv' && body === raw) continue;
+            ops.push([String(key), raw == null ? null : raw, body, store === 'items' ? factOf(next) : null]);
           }
           if (!ops.length) return results;
           const r = n.swap(store, JSON.stringify(ops));
@@ -139,13 +159,22 @@
   // Saves for lists, search and counts, read without their pictures (~35 KB each, stored twice): the
   // whole library with pictures took seconds to parse here and hundreds of MB to hold. Read-only: never
   // write one of these back (its picture is a marker), read the save with store.getItem first.
-  // Parsed once per change: SQLite moves itemsRevision on every write to a save, from any process, so a
-  // search keystroke or a view read again with nothing changed reuses the list. Callers get their own
-  // array; the saves in it are shared, so treat them as read-only too.
+  // A search keystroke or a view read again with nothing changed reuses the list; after a write (from any
+  // process) only the saves that changed are read and parsed, and the others stay the same objects, so
+  // what search keeps beside each one (searchText) still holds. Callers get their own array; the saves in
+  // it are shared, so treat them as read-only too.
   let listed = { revision: -1, items: [] };
   const listItems = () => {
-    const revision = __native.db.itemsRevision();
-    if (revision < 0 || revision !== listed.revision) listed = { revision, items: JSON.parse(__native.db.listItems()) };
+    let r = JSON.parse(__native.db.listChanges(listed.revision));
+    if (r.ids) {
+      const byId = new Map(listed.items.map((i) => [i.id, i]));
+      for (const i of r.changed) byId.set(i.id, i);
+      const items = r.ids.map((id) => byId.get(id));
+      // A save that is in neither would mean a write the change log missed: read them all.
+      if (items.includes(undefined)) r = JSON.parse(__native.db.listChanges(-1));
+      else listed = { revision: r.revision, items };
+    }
+    if (r.items) listed = { revision: r.revision, items: r.items };
     return listed.items.slice();
   };
 
@@ -157,12 +186,19 @@
   store.purgeTrash = async (opts = {}) => {
     const cutoff = new Date((opts.now ?? Date.now()) - (opts.olderThanDays ?? S.TRASH_DAYS ?? 30) * 864e5).toISOString();
     const oldGoals = (await records.all('goals')).some((g) => g.deletedAt && g.deletedAt < cutoff);
-    if (!oldGoals && !JSON.parse(__native.db.trashedBefore(cutoff)).length) return 0;
-    return purgeTrash(opts);
+    const old = JSON.parse(__native.db.trashedBefore(cutoff));
+    if (old.length) await store.deleteForever(old);
+    // Goals ended long ago on a workout you kept: rare, and the shared purge reads every save to get to them.
+    if (oldGoals) await purgeTrash(opts);
+    return old.length;
   };
 
+  // Once per library: whether it already learned is asked first, so the list isn't read for nothing.
   const learnFromLibrary = store.learnFromLibrary.bind(store);
-  store.learnFromLibrary = () => learnFromLibrary(listItems());
+  store.learnFromLibrary = async () => {
+    const learned = (field) => __native.db.has('kv', 'prefs', field);
+    return learned('libraryLearnedAt') && learned('libraryKindsLearnedAt') ? 0 : learnFromLibrary(listItems());
+  };
 
   // A save from the Share Sheet: Chrome's capture rules (src/shared/capture.js), same as the toolbar.
   // The after-save fill-in (AI, Lookups) isn't wired on iOS yet, so its hooks do nothing.
@@ -838,6 +874,7 @@
   // Calls `path` (e.g. "store.importJSON" or "KeepsakeCore.kinds.kindOf") with JSON arguments and
   // reports the JSON result. The only way Swift runs shared code: no string-built scripts.
   globalThis.__call = function (path, argsJSON, ok, fail) {
+    running++;
     Promise.resolve().then(() => {
       const parts = path.split('.');
       let self = globalThis;
@@ -845,7 +882,7 @@
       const fn = self[parts[parts.length - 1]];
       if (typeof fn !== 'function') throw new Error(`No function ${path}`);
       return fn.apply(self, JSON.parse(argsJSON));
-    }).then(
+    }).finally(() => { if (!--running) parsedPrefs = null; }).then(
       (v) => ok(v === undefined ? 'null' : JSON.stringify(v)),
       (e) => fail(String((e && e.message) || e) + (e && e.name ? `|${e.name}` : '')),
     );
