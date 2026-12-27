@@ -1,4 +1,4 @@
-1. Screen recording: attached to this App Review Information (recorded on iPhone, latest iOS). It shows launching the app, saving a recipe from Safari with Share > Binder, cooking mode, the Library, Places and Search tabs, and Settings.
+1. Screen recording: attached to the App Review Information of version 2.2.7 (recorded on iPhone). It shows launching the app, saving a recipe from Safari with Share > Binder, cooking mode, the Library, Places and Search tabs, and Settings.
 
 2. Purpose and audience: Internet Binder is a personal bookmarking app for anyone who saves things they find online (recipes, places, products, workouts, videos, articles) and loses track of them across screenshots and browser tabs. It sorts each save by what it is and helps put it to use: cooking mode for recipes, a map for places, goals for workouts.
 
