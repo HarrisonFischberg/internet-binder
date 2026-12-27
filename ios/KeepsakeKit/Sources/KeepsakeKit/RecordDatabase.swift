@@ -149,6 +149,31 @@ public final class RecordDatabase: @unchecked Sendable {
                 CREATE TRIGGER item_revision_delete AFTER DELETE ON item BEGIN UPDATE item_revision SET n = n + 1; END;
                 """)
         }
+        // Which saves changed since a revision (`itemChanges`): the revision of each save's last write, so a
+        // list already in memory reads again only those. One small row per save, gone when the save is. INSERT OR
+        // REPLACE doesn't fire the delete trigger, and doesn't need to: its insert writes the same row.
+        // (tools/perf/native.mjs reads the SQL of v7 and v8 from this file, so the JavaScript tests run it.)
+        m.registerMigration("v8-item-change") { db in
+            try db.execute(sql: """
+                CREATE TABLE item_change ("key" TEXT PRIMARY KEY NOT NULL, "n" INTEGER NOT NULL) WITHOUT ROWID;
+                CREATE INDEX item_change_n ON item_change("n");
+                DROP TRIGGER item_revision_insert;
+                DROP TRIGGER item_revision_update;
+                DROP TRIGGER item_revision_delete;
+                CREATE TRIGGER item_revision_insert AFTER INSERT ON item BEGIN
+                  UPDATE item_revision SET n = n + 1;
+                  INSERT OR REPLACE INTO item_change ("key", "n") SELECT NEW."key", n FROM item_revision;
+                END;
+                CREATE TRIGGER item_revision_update AFTER UPDATE ON item BEGIN
+                  UPDATE item_revision SET n = n + 1;
+                  INSERT OR REPLACE INTO item_change ("key", "n") SELECT NEW."key", n FROM item_revision;
+                END;
+                CREATE TRIGGER item_revision_delete AFTER DELETE ON item BEGIN
+                  UPDATE item_revision SET n = n + 1;
+                  DELETE FROM item_change WHERE "key" = OLD."key";
+                END;
+                """)
+        }
         return m
     }
 
@@ -168,6 +193,17 @@ public final class RecordDatabase: @unchecked Sendable {
     public func get(_ store: String, _ key: String) throws -> String? {
         let s = try spec(store)
         return try pool.read { db in try String.fetchOne(db, sql: "SELECT body FROM \"\(s.table)\" WHERE key = ?", arguments: [key]) }
+    }
+
+    /// Whether a record is there (and, with `field`, whether its `value` has that field), without handing its
+    /// body over: the learned words are ~300 KB and every start only asks if they exist and were learned.
+    public func has(_ store: String, _ key: String, field: String = "") throws -> Bool {
+        let s = try spec(store)
+        let filter = field.isEmpty ? "" : " AND json_extract(body, '$.value.' || ?) IS NOT NULL"
+        let arguments: [String] = field.isEmpty ? [key] : [key, field]
+        return try pool.read { db in
+            try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM \"\(s.table)\" WHERE key = ?\(filter))", arguments: StatementArguments(arguments)) ?? false
+        }
     }
 
     public func byIndex(_ store: String, _ index: String, _ value: String) throws -> String {
@@ -214,17 +250,52 @@ public final class RecordDatabase: @unchecked Sendable {
         wroteLocally()
     }
 
-    /// Saves not in the Trash, newest first, each without the pictures stored inside it (`Library.listBody`),
-    /// for the shared code's lists, search and counts: the whole library with its pictures was ~75 KB a
-    /// save, parsed in JavaScript on every search keystroke and every change.
-    public func liveItemsForLists() throws -> String {
-        let bodies = try pool.read { db in
-            try String.fetchAll(db, sql: "SELECT \(Library.listBody) FROM item WHERE deletedAt IS NULL ORDER BY createdAt DESC")
-        }
-        return "[" + bodies.joined(separator: ",") + "]"
+    /// What a list of saves read at an earlier revision has to do to be up to date.
+    enum ItemChanges {
+        case unchanged
+        /// Read every save: nothing was read yet, or more than half of them changed (an import).
+        case all(revision: Int)
+        /// Read the saves changed since (`changedItems`). `order` is every save not in the Trash, as listed.
+        case changed(revision: Int, order: [String])
     }
 
-    /// Moves whenever any save is written or removed, by any process (the v7 triggers).
+    /// Newest first; saves made at the same moment (an import) in the order they were written.
+    static let listOrder = "ORDER BY createdAt DESC, rowid"
+    /// The saves behind `ItemChanges.changed`, given the revision the list was read at. Saves now in the Trash
+    /// are left out, as they are from `order`.
+    static let changedItems = "FROM item_change CROSS JOIN item ON item.key = item_change.key WHERE item_change.n > ? AND item.deletedAt IS NULL"
+
+    static func itemChanges(_ db: Database, since: Int) throws -> ItemChanges {
+        let revision = try Int.fetchOne(db, sql: "SELECT n FROM item_revision") ?? 0
+        if since == revision { return .unchanged }
+        guard since >= 0, since < revision else { return .all(revision: revision) }
+        let order = try String.fetchAll(db, sql: "SELECT key FROM item WHERE deletedAt IS NULL \(listOrder)")
+        let changed = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM item_change WHERE n > ?", arguments: [since]) ?? 0
+        return changed * 2 > order.count ? .all(revision: revision) : .changed(revision: revision, order: order)
+    }
+
+    /// Saves not in the Trash, newest first, each without the pictures stored inside it (`Library.listBody`),
+    /// for the shared code's lists, search and counts. `since` is the revision its list was read at (-1: none):
+    ///   {} nothing changed · {revision, items} every save · {revision, ids, changed} the order of every save
+    ///   and the bodies of those that changed, the rest being as they were.
+    /// The whole library, read and parsed again after every write, was most of the work each write caused.
+    public func listChanges(since: Int) throws -> String {
+        try pool.read { db in
+            switch try Self.itemChanges(db, since: since) {
+            case .unchanged:
+                return "{}"
+            case .all(let revision):
+                let bodies = try String.fetchAll(db, sql: "SELECT \(Library.listBody) FROM item WHERE deletedAt IS NULL \(Self.listOrder)")
+                return "{\"revision\":\(revision),\"items\":[" + bodies.joined(separator: ",") + "]}"
+            case .changed(let revision, let order):
+                let bodies = try String.fetchAll(db, sql: "SELECT \(Library.listBody) \(Self.changedItems)", arguments: [since])
+                let ids = String(decoding: try JSONSerialization.data(withJSONObject: order), as: UTF8.self)
+                return "{\"revision\":\(revision),\"ids\":\(ids),\"changed\":[" + bodies.joined(separator: ",") + "]}"
+            }
+        }
+    }
+
+    /// Moves whenever any save is written or removed, by any process (the v7 and v8 triggers).
     public func itemsRevision() throws -> Int {
         try pool.read { db in try Int.fetchOne(db, sql: "SELECT n FROM item_revision") ?? 0 }
     }
@@ -331,7 +402,7 @@ public final class RecordDatabase: @unchecked Sendable {
                 if current != op.expected { return false }
             }
             for op in ops {
-                if let next = op.next { try upsert(db, s, store: store, body: next, fact: op.fact) } else { try delete(db, s, store: store, key: op.key) }
+                if let next = op.next { try upsert(db, s, store: store, body: next, key: op.key, fact: op.fact) } else { try delete(db, s, store: store, key: op.key) }
             }
             return true
         }
@@ -348,20 +419,30 @@ public final class RecordDatabase: @unchecked Sendable {
         wroteLocally()
     }
 
-    func upsert(_ db: Database, _ s: StoreSpec, store: String, body: String, fact: String? = nil, track: Bool = true) throws {
+    /// `key`: the record's key when the caller has it. A store with no columns beside the body (kv: the learned
+    /// words, ~300 KB) is then written without decoding the body only to find its key.
+    func upsert(_ db: Database, _ s: StoreSpec, store: String, body: String, key known: String? = nil, fact: String? = nil, track: Bool = true) throws {
+        if s.columns.isEmpty, let known, !known.isEmpty {
+            try db.execute(sql: "INSERT OR REPLACE INTO \"\(s.table)\" (key, body) VALUES (?, ?)", arguments: [known, body])
+            if track { try Self.markPending(db, store: store, key: known) } else { try noteOutbound(db, store: store, key: known) }
+            return
+        }
         guard let obj = try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any],
               let key = obj[s.keyField] as? String, !key.isEmpty
         else { throw DatabaseError(message: "A \(store) record has no \(s.keyField)") }
-        let names = s.columns.keys.sorted()
+        var names = s.columns.keys.sorted()
         var args: [(any DatabaseValueConvertible)?] = [key]
         for name in names { args.append(Self.column(obj[name])) }
+        // The key fact goes in with the save: as an UPDATE after it, SQLite wrote the whole row, pictures
+        // and all, a second time.
+        if store == "items" { names.append("fact"); args.append(fact) }
         args.append(body)
         let cols = (["key"] + names + ["body"]).map { "\"\($0)\"" }.joined(separator: ", ")
         let marks = Array(repeating: "?", count: names.count + 2).joined(separator: ", ")
         try db.execute(sql: "INSERT OR REPLACE INTO \"\(s.table)\" (\(cols)) VALUES (\(marks))", arguments: StatementArguments(args))
-        if store == "items" {
-            try db.execute(sql: "UPDATE item SET fact = ? WHERE key = ?", arguments: [fact, key])
-            // Written from Swift (iCloud, Safari on the Mac) with the cover picture twice: kept once.
+        // Written from Swift (iCloud, Safari on the Mac) with the cover picture twice: kept once. Asked of the
+        // record in hand first, as the shared code's own saves arrive packed.
+        if store == "items", let image = obj["image"] as? String, !image.isEmpty, (obj["images"] as? [Any])?.first as? String == image {
             try packPictures(db, key: key)
         }
         if track { try Self.markPending(db, store: store, key: key) } else { try noteOutbound(db, store: store, key: key) }

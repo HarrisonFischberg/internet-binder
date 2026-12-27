@@ -667,8 +667,8 @@ export function createStore(kv, db = memoryRecordBackend()) {
         // The AI change log was one growing array; each entry is its own record now.
         await splitAiLog();
         if (!(await db.count('collections'))) await db.put('collections', Object.values(defaultCollections()));
-        if (!(await db.get('kv', 'prefs'))) await kvSet('prefs', emptyPrefs());
-        if (!(await db.get('kv', 'importHistory'))) await kvSet('importHistory', { instagram: {} });
+        if (!(await db.has('kv', 'prefs'))) await kvSet('prefs', emptyPrefs());
+        if (!(await db.has('kv', 'importHistory'))) await kvSet('importHistory', { instagram: {} });
         const textRepaired = raw[KEYS.meta]?.textRepairedAt ? null : await repairEncodedText();
         const kindCollections = raw[KEYS.meta]?.kindCollectionsRemovedAt ? null : await removeKindCollections();
         const aiBacklog = raw[KEYS.meta]?.aiBacklogAt ? null : await queueUnreadImports();
@@ -891,6 +891,12 @@ export function createStore(kv, db = memoryRecordBackend()) {
       // A post you gave another kind teaches the sorter what posts like it are (categorizer.learnedKindOf).
       if (rekindedFrom !== undefined) await kvUpdate('prefs', emptyPrefs(), (prefs) => learnKindFromCorrection(next, rekindedFrom, next.kind, { ...emptyPrefs(), ...prefs }));
       return next;
+    },
+
+    // You moved a save into a Lifestyle view or out of one: posts like it are that kind ('link' for a post
+    // that went to a collection). The move itself is written by 'kind', which updateItem doesn't learn from.
+    async learnKindMove(item, from, to) {
+      if (item && from !== to) await kvUpdate('prefs', emptyPrefs(), (prefs) => learnKindFromCorrection(item, from, to, { ...emptyPrefs(), ...prefs }));
     },
 
     // Moves items to the Trash. They stay restorable for TRASH_DAYS.

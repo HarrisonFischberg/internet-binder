@@ -3079,13 +3079,17 @@ async function putItems(items, target, { learn = 'light' } = {}) {
   if (target.startsWith('kind:')) {
     const kind = target.slice(5);
     for (const it of items) {
-      await store.updateItem(it.id, kindChangePatch(it, kind, { yours: true }), { by: 'kind' });
+      const now = await store.updateItem(it.id, kindChangePatch(it, kind, { yours: true }), { by: 'kind' });
+      await store.learnKindMove(now, kindOf(it), kind);
       send({ type: MSG.FILL_ITEM, itemId: it.id });
     }
     UI.toast(`Moved to ${kindInfo(kind).plural}.`);
     return;
   }
-  for (const it of items) if (hasOwnView(kindOf(it))) await store.updateItem(it.id, { kind: shoppingKindFor(it), details: {} }, { by: 'kind' });
+  for (const it of items) if (hasOwnView(kindOf(it))) {
+    const now = await store.updateItem(it.id, { kind: shoppingKindFor(it), details: {} }, { by: 'kind' });
+    await store.learnKindMove(now, kindOf(it), 'link');
+  }
   await store.moveItems(items.map((i) => i.id), target, { learn });
   const col = await store.getCollection(target);
   UI.toast(`Moved to ${col ? col.name : 'collection'}.`);

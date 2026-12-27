@@ -6,6 +6,7 @@
 // Two implementations share one small interface, so tests run the same store code in Node:
 //   all(store)                      every record
 //   get(store, key)                 one record or undefined
+//   has(store, key)                 whether it is there, without reading it
 //   byIndex(store, index, value)    records whose index matches
 //   count(store)
 //   put(store, records[])           insert or replace
@@ -162,6 +163,10 @@ export function idbBackend(factory = globalThis.indexedDB, name = DB_NAME, { jou
       const db = await open();
       return req(db.transaction(store).objectStore(store).get(key));
     },
+    async has(store, key) {
+      const db = await open();
+      return (await req(db.transaction(store).objectStore(store).count(key))) > 0;
+    },
     async byIndex(store, index, value) {
       const db = await open();
       return req(db.transaction(store).objectStore(store).index(index).getAll(value));
@@ -268,6 +273,7 @@ export function memoryRecordBackend({ failWrites = null } = {}) {
     data,
     async all(store) { return [...data[store].values()].map(clone); },
     async get(store, key) { return clone(data[store].get(key)); },
+    async has(store, key) { return data[store].has(key); },
     async byIndex(store, index, value) { return [...data[store].values()].filter((r) => r[index] === value).map(clone); },
     async count(store) { return data[store].size; },
     async put(store, records) {

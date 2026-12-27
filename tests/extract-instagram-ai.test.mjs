@@ -51,7 +51,7 @@ test('extract: canonical link and selection hint', () => {
 // --- Instagram -----------------------------------------------------------------------------
 const { window } = new JSDOM('');
 globalThis.DOMParser = window.DOMParser;
-const { parsePostHtml, titleFromCaption, postKindFromUrl } = await import('../keepsake/src/instagram/post.js');
+const { parsePostHtml, parsePostBundle, titleFromCaption, postKindFromUrl } = await import('../keepsake/src/instagram/post.js');
 
 test('extract: an Instagram post whose og:url is the /<user>/reel/ form keeps its head (Safari gets a bare "Instagram" title)', () => {
   const p = extractFrom(`<html><head><title>Instagram</title>
@@ -75,6 +75,27 @@ test('instagram: post page parsed from meta tags; javascript: and instagram link
   assert.ok(d.links.some((l) => l.url.startsWith('https://fenwick.example')));
   assert.ok(!d.links.some((l) => /javascript:|instagram\.com/.test(l.url)));
   assert.equal(d.loginWall, false);
+});
+
+test('instagram: only the wrapper’s closing quote and period come off a caption', () => {
+  const url = 'https://www.instagram.com/reel/AbCdE12/';
+  const captions = [
+    'Brown butter pasta', 'Brown butter pasta.', 'She said "go"', 'She said "go."', 'She said "go".', '"Be kind"', '“Be kind”', 'Is it "done"?',
+    'Wait for it...', 'Pasta night 🍝', 'He yelled "pasta" 🍝', 'Line one.\n\n"Line two".', 'So "good".. ',
+  ];
+  for (const caption of captions) {
+    for (const [meta, why] of [
+      [{ 'og:description': `1,204 likes, 33 comments - miachen on October 11, 2026: "${caption}". ` }, 'counts, closing period and space'],
+      [{ 'og:description': `24K likes, 171 comments - miachen on March 3, 2025: "${caption}"` }, 'counts, no period'],
+      [{ 'og:description': `miachen on Instagram: "${caption}".` }, 'account name'],
+      [{ 'og:description': `Mia Chen | Food on Instagram: "${caption}".` }, 'display name'],
+      [{ 'og:title': `Mia Chen on Instagram: "${caption}"` }, 'title only'],
+      [{ 'og:title': `Mia Chen on Instagram: “${caption}”.` }, 'curly quotes'],
+    ]) assert.equal(parsePostBundle({ meta }, url).caption, caption.trim(), why);
+  }
+  // Nothing wrapped it: nothing comes off.
+  assert.equal(parsePostBundle({ meta: { 'og:description': 'miachen on Instagram: She said "go".' } }, url).caption, 'She said "go".');
+  assert.equal(parsePostBundle({ meta: { 'og:description': '3,010 likes, 9 comments - mia.chen on May 1, 2026: "Hi".' } }, url).creator, 'mia.chen');
 });
 
 test('instagram: login wall detected', () => {

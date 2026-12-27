@@ -1,9 +1,5 @@
-Share a link with a caption or screenshot and Binder can use both to fill in details. Check where your save landed, then edit recipe ingredients and steps, workout exercises, or a place’s address and map pin.
+Shared links are now saved right away. If the share sheet closes early or you have no connection, Binder keeps the link and fills in the details when you open the app.
 
-Find saves by more details, including a store name, product model, or street address.
+Fewer posts land in the wrong place. Binder learns more from the posts you put in your collections and from the ones you move, and leaves more of the unsure ones in Review for you.
 
-Search responds faster as you type, especially when a short query has no matches or a word is misspelled.
-
-Use Fix with AI in Library Review to sort waiting saves, or in Places Review to check every place and add confirmed locations to the map. The Library also has a simpler header and a wider search bar.
-
-Fix with AI now opens full screen so you can follow its progress or tap Work in background. In Places Review, you can scroll from a card without accidentally opening it.
+Your library and Wish List refresh faster after each save.

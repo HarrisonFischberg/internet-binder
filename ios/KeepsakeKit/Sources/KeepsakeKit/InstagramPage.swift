@@ -17,6 +17,16 @@ public enum InstagramPage {
         return u.path.range(of: #"/(?:p|reel|reels|tv)/[A-Za-z0-9_-]{5,}"#, options: .regularExpression) != nil
     }
 
+    /// The key the shared code finds this post by among your saves (url.js normalizeUrl, `item.urlKey`), or
+    /// nil for an address it keys another way. The tests hold the two together.
+    static func urlKey(_ url: String) -> String? {
+        guard isPost(url), let path = URL(string: url)?.path,
+              let r = path.range(of: #"^/(?:[^/]+/)?(?:p|reels|reel)/[A-Za-z0-9_-]+"#, options: .regularExpression) else { return nil }
+        let parts = path[r].split(separator: "/")
+        guard let code = parts.last, let kind = parts.dropLast().last else { return nil }
+        return "instagram.com/\(kind == "reels" ? "reel" : String(kind))/\(code)"
+    }
+
     /// The page for a post: always https://www.instagram.com/p|reel/<code>/ (no tracking parameters).
     static func pageURL(_ url: String) -> URL? {
         guard let u = URL(string: url),
@@ -119,8 +129,7 @@ extension Library {
         // Any other app's link (TikTok, YouTube, Reddit, Pinterest, a web page…): what its site publishes (LinkReader.swift).
         if LinkReader.canRead(url) { return await withLinkRead(p, transport: transport) }
         guard let url, InstagramPage.isPost(url) else { return p }
-        let settings = (try? await settings()) ?? [:]
-        if (settings["instagram"] as? [String: Any])?["readPostDetails"] as? Bool == false { p["igRead"] = "off"; return p }
+        if !mayRead(url) { p["igRead"] = "off"; return p }
         guard let bundle = await InstagramPage.read(url, transport: transport) else { p["igRead"] = "none"; return p }
         let meta = bundle["meta"] as? [String: String] ?? [:]
         p["igBundle"] = bundle

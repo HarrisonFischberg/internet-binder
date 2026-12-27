@@ -69,6 +69,12 @@ if (review[0]) await step(env, 'views.detail', () => env.call('views.detail', [r
 const cols = await env.call('store.getCollections');
 if (review[0] && cols[0]) await step(env, 'views.put (file one save)', () => env.call('views.put', [[review[0].id], cols[0].id, 'strong']));
 await step(env, 'views.wishList (after a write)', () => env.call('views.wishList'));
+// The list itself after one save changed, on its own (collections aren't read, nothing is formatted).
+const one = (await env.call('views.ofKind', ['recipe']))[0] || review[0];
+if (one) {
+  await env.call('store.updateItem', [one.id, { note: 'perf' }]);
+  await step(env, 'list after one save', () => env.call('views.ofKind', ['no-such-kind']));
+}
 if (review[1]) await step(env, 'store.deleteItems (trash one)', () => env.call('store.deleteItems', [[review[1].id]]));
 if (review[1]) await step(env, 'store.restoreItems', () => env.call('store.restoreItems', [[review[1].id]]));
 await step(env, 'store.getTrash', () => env.call('store.getTrash'));

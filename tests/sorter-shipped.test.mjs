@@ -12,9 +12,11 @@ const fresh = sorterAnswers(cat);
 // The same answers from categorizer.js at 34d01f8 (LAB empty, before SHIPPED), by tests/helpers/sorter-answers.mjs.
 const BEFORE_SHIPPED = 'd847d643d0bc59ad';
 
-const WINNER = (() => { const { stem, ...rest } = VARIANTS['r2-nb-soft']; return rest; })();
+// Added since, from the rolling replay (tools/qa/rolling.mjs): see SHIPPED in categorizer.js.
+const ADDED = { kindPlaces: true, tileRun: 30 };
+const WINNER = (() => { const { stem, ...rest } = VARIANTS['r2-nb-soft']; return { ...rest, ...ADDED }; })();
 
-test('SHIPPED is the r2-nb-soft variant without the stemmer, switch for switch, and the lab names it `shipped`', () => {
+test('SHIPPED is the r2-nb-soft variant without the stemmer plus what was added since, switch for switch, and the lab names it `shipped`', () => {
   assert.equal(VARIANTS['r2-nb-soft'].stem, true);
   assert.deepEqual(JSON.parse(JSON.stringify(cat.SHIPPED)), WINNER);
   assert.ok(!cat.SHIPPED.stem, 'no stemmer: learned words stay as written, nothing to rewrite');

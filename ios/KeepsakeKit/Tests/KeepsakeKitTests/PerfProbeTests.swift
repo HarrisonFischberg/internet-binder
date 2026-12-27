@@ -73,6 +73,13 @@ import Foundation
             _ = try await timed("app: search \"\(query)\"") { try await app.search(query) }
         }
         _ = try await timed("app: after-save work") { try await app.finishSaves() }
+        // One save changes: what the screens' list and the shared code's list each cost to catch up.
+        let first = try await timed("app: every save decoded") { try app.saves() }
+        if let id = first.first?.id {
+            try await app.update(id, ["note": "perf"])
+            _ = try await timed("app: saves() after one save") { try app.saves() }
+            _ = try await timed("app: Wish List after one save") { try await app.wishList() }
+        }
         print(lines.joined(separator: "\n"))
     }
 }

@@ -47,17 +47,20 @@ protocol PageTransport: NetworkTransport {
 }
 
 public struct URLSessionTransport: PageTransport {
-    let session: URLSession
-    public init() {
+    /// One for the whole process: a second share a moment later (or a short link's second round) goes out on
+    /// the connection the first one opened, instead of making a new one. No cookies, nothing kept on disk.
+    private static let shared: (session: URLSession, bodies: BodyReader) = {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
         config.urlCache = nil
         config.timeoutIntervalForRequest = 45
-        session = URLSession(configuration: config)
-    }
+        let bodies = BodyReader()
+        return (URLSession(configuration: config, delegate: bodies, delegateQueue: nil), bodies)
+    }()
+    public init() {}
     public func send(_ request: URLRequest) async throws -> (status: Int, body: Data) {
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await Self.shared.session.data(for: request)
         return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
     }
     public func send(_ request: URLRequest, limit: Int) async throws -> (status: Int, body: Data)? {
@@ -65,14 +68,73 @@ public struct URLSessionTransport: PageTransport {
         return (result.status, result.body)
     }
     func page(_ request: URLRequest, limit: Int) async throws -> (status: Int, body: Data, url: URL?)? {
-        let (bytes, response) = try await session.bytes(for: request)
-        // A big file (a video the AI's search found) is never downloaded just to be thrown away.
-        if response.expectedContentLength > Int64(limit) { bytes.task.cancel(); return nil }
-        var data = Data()
-        for try await byte in bytes {
-            data.append(byte)
-            if data.count > limit { bytes.task.cancel(); return nil }
+        try await Self.shared.bodies.read(Self.shared.session.dataTask(with: request), limit: limit)
+    }
+}
+
+/// Collects a response in the pieces it arrives in, and stops as soon as it passes a limit: a big file (a
+/// video the AI's search found) is never downloaded just to be thrown away. `URLSession.bytes` can stop too,
+/// but hands over one byte at a time, which cost 10 ms or more for each page. Requests made any other way
+/// on the same session (`URLSession.data`) aren't in `reads`, and are left alone.
+final class BodyReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {   // `reads` only under `lock`
+    typealias Answer = (status: Int, body: Data, url: URL?)
+
+    private final class Read {
+        let limit: Int
+        var body = Data()
+        var waiter: CheckedContinuation<Answer?, Error>?
+        init(limit: Int, waiter: CheckedContinuation<Answer?, Error>) {
+            self.limit = limit
+            self.waiter = waiter
         }
-        return ((response as? HTTPURLResponse)?.statusCode ?? 0, data, response.url)
+    }
+    private let lock = NSLock()
+    private var reads: [Int: Read] = [:]
+
+    /// Runs `task` (not started yet). nil: the body is bigger than `limit`.
+    func read(_ task: URLSessionDataTask, limit: Int) async throws -> Answer? {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Answer?, Error>) in
+                lock.withLock { reads[task.taskIdentifier] = Read(limit: limit, waiter: waiter) }
+                task.resume()
+                // Cancelled before it was listed here: the handler below found nothing to end.
+                if Task.isCancelled { stop(task) }
+            }
+        } onCancel: {
+            self.stop(task)
+        }
+    }
+
+    private func stop(_ task: URLSessionTask) {
+        task.cancel()
+        end(task, .failure(URLError(.cancelled)))
+    }
+
+    /// Answers whoever waits for this task, once.
+    private func end(_ task: URLSessionTask, _ result: Result<Answer?, Error>) {
+        let waiter = lock.withLock { reads.removeValue(forKey: task.taskIdentifier)?.waiter }
+        waiter?.resume(with: result)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let tooBig = lock.withLock { () -> Bool in
+            guard let read = reads[dataTask.taskIdentifier] else { return false }
+            let announced = dataTask.response?.expectedContentLength ?? -1
+            guard announced <= Int64(read.limit), read.body.count + data.count <= read.limit else { return true }
+            read.body.append(data)
+            return false
+        }
+        if tooBig {
+            dataTask.cancel()
+            end(dataTask, .success(nil))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error { return end(task, .failure(error)) }
+        let body = lock.withLock { reads[task.taskIdentifier]?.body } ?? Data()
+        // The response's own address: where any redirects led (LinkReader.mapDestination).
+        let answer: Answer = (status: (task.response as? HTTPURLResponse)?.statusCode ?? 0, body: body, url: task.response?.url)
+        end(task, .success(answer))
     }
 }

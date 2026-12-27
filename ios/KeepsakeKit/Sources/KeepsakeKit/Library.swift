@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import os
 
 /// One save as the screens need it. Decoded from the stored record (the shared schema), so it never
 /// drifts from what Chrome writes; unknown fields are simply not read here.
@@ -137,7 +138,76 @@ public final class Library: @unchecked Sendable {
     // MARK: reads
 
     public func saves(trash: Bool = false) throws -> [Save] {
-        try database.pool.read { try Self.fetchSaves($0, trash: trash) }
+        let kept = self.kept
+        return try database.pool.read { db in try trash ? Self.fetchSaves(db, trash: true) : Self.liveSaves(db, kept: kept) }
+    }
+
+    /// Every save not in the Trash as last decoded for `saves()` or `observeSaves()`, and the revision it was
+    /// read at. Empty until one of those is asked, which the Share Extension and the widgets never do.
+    private let kept = OSAllocatedUnfairLock<Listed?>(initialState: nil)
+
+    struct Listed: Sendable {
+        let revision: Int
+        let saves: [Save]
+        /// Saves whose body couldn't be decoded: left out of `saves`, as `decodeRows` leaves them out.
+        let unreadable: Set<String>
+    }
+
+    /// `fetchSaves(trash: false)`, decoding only the saves that changed since the list was last read
+    /// (RecordDatabase.itemChanges). The list is worked out from one snapshot of the database and the lock is
+    /// held only to take or leave it, so two reads at once are each right and the newer one is kept.
+    static func liveSaves(_ db: Database, kept: OSAllocatedUnfairLock<Listed?>) throws -> [Save] {
+        let last = kept.withLock { $0 }
+        let next: Listed
+        switch try RecordDatabase.itemChanges(db, since: last?.revision ?? -1) {
+        case .unchanged:
+            return last?.saves ?? []
+        case .all(let revision):
+            next = try readAll(db, revision: revision)
+        case .changed(let revision, let order):
+            next = try last.flatMap { try patch(db, $0, revision: revision, order: order) } ?? readAll(db, revision: revision)
+        }
+        // Lower than the kept one: an older snapshot, or another database underneath. Read whole next time.
+        kept.withLock { if ($0?.revision ?? -1) <= next.revision { $0 = next } else { $0 = nil } }
+        return next.saves
+    }
+
+    private static func readAll(_ db: Database, revision: Int) throws -> Listed {
+        let rows = try Row.fetchAll(db, sql: "SELECT key, \(listBody) AS body, fact FROM item WHERE deletedAt IS NULL \(RecordDatabase.listOrder)")
+        let read = decodeKeyed(rows)
+        return Listed(revision: revision, saves: read.compactMap { $0.save }, unreadable: Set(read.filter { $0.save == nil }.map { $0.key }))
+    }
+
+    /// `last` with the saves changed since read again and everything in `order`. Nil if a save in `order` is in
+    /// neither, which would mean the change log missed a write: the caller then reads them all.
+    private static func patch(_ db: Database, _ last: Listed, revision: Int, order: [String]) throws -> Listed? {
+        let rows = try Row.fetchAll(db, sql: "SELECT item.key AS key, \(listBody) AS body, fact \(RecordDatabase.changedItems)", arguments: [last.revision])
+        let changed = Dictionary(decodeKeyed(rows).map { ($0.key, $0.save) }, uniquingKeysWith: { a, _ in a })
+        let at = Dictionary(last.saves.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { a, _ in a })
+        var saves: [Save] = []
+        saves.reserveCapacity(order.count)
+        var unreadable = Set<String>()
+        for key in order {
+            if let read = changed[key] {
+                if let save = read { saves.append(save) } else { unreadable.insert(key) }
+            } else if let i = at[key] {
+                saves.append(last.saves[i])
+            } else if last.unreadable.contains(key) {
+                unreadable.insert(key)
+            } else {
+                return nil
+            }
+        }
+        return Listed(revision: revision, saves: saves, unreadable: unreadable)
+    }
+
+    private static func decodeKeyed(_ rows: [Row]) -> [(key: String, save: Save?)] {
+        let decoder = JSONDecoder()
+        return rows.map { row -> (key: String, save: Save?) in
+            var save = try? decoder.decode(Save.self, from: Data((row["body"] as String).utf8))
+            save?.fact = row["fact"]
+            return (key: row["key"] as String, save: save)
+        }
     }
 
     /// No saves outside the Trash, asked of the column rather than by reading every save.
@@ -306,9 +376,12 @@ public final class Library: @unchecked Sendable {
     }
 
     /// Live saves for SwiftUI. Changes made in this process arrive at once; changes from the Share
-    /// Extension arrive when the app calls `refresh` (on becoming active).
+    /// Extension arrive when the app calls `refresh` (on becoming active). Only the saves that changed are
+    /// decoded again (`liveSaves`). The table is named rather than left to GRDB to see in the reads, because
+    /// which tables a read touches depends on what changed.
     public func observeSaves() -> AsyncValueObservation<[Save]> {
-        ValueObservation.tracking { try Self.fetchSaves($0, trash: false) }.values(in: database.pool)
+        let kept = self.kept
+        return ValueObservation.tracking(region: Table("item"), fetch: { try Self.liveSaves($0, kept: kept) }).values(in: database.pool)
     }
 
     // MARK: writes (through the shared store)
@@ -356,7 +429,12 @@ public final class Library: @unchecked Sendable {
     /// reader found (Safari), or just a URL, title and text from another app.
     public func capture(product: [String: Any], source: String = "share-sheet") async throws -> CaptureResult {
         try await prepare()
-        let r = try await core.call("capture", [product, ["source": source, "instant": true]]) as? [String: Any] ?? [:]
+        return try captureResult(try await core.call("capture", [product, ["source": source, "instant": true]]))
+    }
+
+    /// What `capture`, `begin` and `finish` answer, checked against the library.
+    func captureResult(_ answer: Any) throws -> CaptureResult {
+        let r = answer as? [String: Any] ?? [:]
         if let message = r["error"] as? String, r["ok"] as? Bool != true { throw CoreError.failed(message) }
         // A JS response alone is not a receipt. The host may dismiss this extension
         // as soon as capture returns, so require a readable row in the shared library.
